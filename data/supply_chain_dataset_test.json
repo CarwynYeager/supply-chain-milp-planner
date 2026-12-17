@@ -1,0 +1,250 @@
+{
+  "horizon": 12,
+  "warehouse_capacity": 1720.0,
+  "volume_unit": "m3",
+  "currency_unit": "USD",
+  "suppliers": [
+    {
+      "id": "SUP-1",
+      "name": "Offshore Value",
+      "lead_time": 2,
+      "price_multiplier": 1.0,
+      "fixed_order_cost": 520.0,
+      "moq_multiplier": 1.25,
+      "weekly_capacity": [
+        450.0,
+        448.0,
+        461.0,
+        455.0,
+        437.0,
+        445.0,
+        456.0,
+        442.0,
+        461.0,
+        460.0,
+        457.0,
+        446.0
+      ]
+    },
+    {
+      "id": "SUP-2",
+      "name": "Regional Balanced",
+      "lead_time": 1,
+      "price_multiplier": 1.09,
+      "fixed_order_cost": 280.0,
+      "moq_multiplier": 1.0,
+      "weekly_capacity": [
+        330.0,
+        329.0,
+        321.0,
+        320.0,
+        334.0,
+        336.0,
+        332.0,
+        323.0,
+        337.0,
+        334.0,
+        320.0,
+        324.0
+      ]
+    },
+    {
+      "id": "SUP-3",
+      "name": "Express Local",
+      "lead_time": 0,
+      "price_multiplier": 1.22,
+      "fixed_order_cost": 170.0,
+      "moq_multiplier": 0.6,
+      "weekly_capacity": [
+        225.0,
+        219.0,
+        220.0,
+        220.0,
+        219.0,
+        214.0,
+        214.0,
+        215.0,
+        218.0,
+        221.0,
+        217.0,
+        218.0
+      ]
+    }
+  ],
+  "skus": [
+    {
+      "id": "SKU-01",
+      "name": "Consumer Electronics Pack",
+      "base_unit_cost": 52.0,
+      "holding_cost": 1.21,
+      "backorder_penalty": 68.0,
+      "volume": 1.4,
+      "safety_stock": 21.0,
+      "initial_inventory": 51.0,
+      "base_moq": 30.0,
+      "in_transit": [
+        37.0,
+        42.0
+      ],
+      "demand": [
+        41.0,
+        44.0,
+        41.0,
+        46.0,
+        46.0,
+        50.0,
+        62.0,
+        70.0,
+        82.0,
+        80.0,
+        67.0,
+        54.0
+      ]
+    },
+    {
+      "id": "SKU-02",
+      "name": "Home Kitchen Appliance",
+      "base_unit_cost": 31.0,
+      "holding_cost": 0.86,
+      "backorder_penalty": 36.0,
+      "volume": 2.8,
+      "safety_stock": 14.0,
+      "initial_inventory": 35.0,
+      "base_moq": 18.0,
+      "in_transit": [
+        23.0,
+        21.0
+      ],
+      "demand": [
+        26.0,
+        27.0,
+        28.0,
+        28.0,
+        30.0,
+        31.0,
+        40.0,
+        53.0,
+        55.0,
+        54.0,
+        41.0,
+        37.0
+      ]
+    },
+    {
+      "id": "SKU-03",
+      "name": "Industrial Fastener Kit",
+      "base_unit_cost": 17.0,
+      "holding_cost": 0.56,
+      "backorder_penalty": 20.0,
+      "volume": 0.7,
+      "safety_stock": 29.0,
+      "initial_inventory": 65.0,
+      "base_moq": 39.0,
+      "in_transit": [
+        44.0,
+        48.0
+      ],
+      "demand": [
+        61.0,
+        62.0,
+        60.0,
+        61.0,
+        64.0,
+        70.0,
+        83.0,
+        103.0,
+        112.0,
+        102.0,
+        95.0,
+        81.0
+      ]
+    },
+    {
+      "id": "SKU-04",
+      "name": "Modular Packaging Unit",
+      "base_unit_cost": 9.5,
+      "holding_cost": 0.21,
+      "backorder_penalty": 11.0,
+      "volume": 1.0,
+      "safety_stock": 33.0,
+      "initial_inventory": 86.0,
+      "base_moq": 44.0,
+      "in_transit": [
+        53.0,
+        53.0
+      ],
+      "demand": [
+        66.0,
+        68.0,
+        64.0,
+        66.0,
+        68.0,
+        73.0,
+        95.0,
+        106.0,
+        117.0,
+        109.0,
+        103.0,
+        86.0
+      ]
+    },
+    {
+      "id": "SKU-05",
+      "name": "Precision Sensor Module",
+      "base_unit_cost": 46.0,
+      "holding_cost": 1.16,
+      "backorder_penalty": 54.0,
+      "volume": 1.2,
+      "safety_stock": 16.0,
+      "initial_inventory": 38.0,
+      "base_moq": 17.0,
+      "in_transit": [
+        25.0,
+        27.0
+      ],
+      "demand": [
+        30.0,
+        31.0,
+        30.0,
+        31.0,
+        31.0,
+        34.0,
+        45.0,
+        56.0,
+        60.0,
+        55.0,
+        50.0,
+        42.0
+      ]
+    },
+    {
+      "id": "SKU-06",
+      "name": "Power Adapter Assembly",
+      "base_unit_cost": 25.0,
+      "holding_cost": 0.75,
+      "backorder_penalty": 28.0,
+      "volume": 1.7,
+      "safety_stock": 18.0,
+      "initial_inventory": 47.0,
+      "base_moq": 22.0,
+      "in_transit": [
+        30.0,
+        34.0
+      ],
+      "demand": [
+        39.0,
+        37.0,
+        39.0,
+        41.0,
+        44.0,
+        46.0,
+        56.0,
+        69.0,
+        73.0,
+        70.0,
+        60.0,
+        52.0
+      ]
+    }
+  ]
+}

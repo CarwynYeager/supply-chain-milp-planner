@@ -1,0 +1,118 @@
+{
+  "horizon": 12,
+  "warehouse_capacity": 1800.0,
+  "volume_unit": "m3",
+  "currency_unit": "USD",
+  "suppliers": [
+    {
+      "id": "SUP-1",
+      "name": "Offshore Value",
+      "lead_time": 2,
+      "price_multiplier": 1.00,
+      "fixed_order_cost": 600.0,
+      "moq_multiplier": 1.5,
+      "payment_terms_days": 45.0,
+      "weekly_capacity": [420.0, 420.0, 420.0, 420.0, 420.0, 420.0, 420.0, 420.0, 420.0, 420.0, 420.0, 420.0]
+    },
+    {
+      "id": "SUP-2",
+      "name": "Regional Balanced",
+      "lead_time": 1,
+      "price_multiplier": 1.12,
+      "fixed_order_cost": 320.0,
+      "moq_multiplier": 1.0,
+      "payment_terms_days": 30.0,
+      "weekly_capacity": [300.0, 300.0, 300.0, 300.0, 300.0, 300.0, 300.0, 300.0, 300.0, 300.0, 300.0, 300.0]
+    },
+    {
+      "id": "SUP-3",
+      "name": "Express Local",
+      "lead_time": 0,
+      "price_multiplier": 1.28,
+      "fixed_order_cost": 150.0,
+      "moq_multiplier": 0.5,
+      "payment_terms_days": 15.0,
+      "weekly_capacity": [200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0]
+    }
+  ],
+  "skus": [
+    {
+      "id": "SKU-01",
+      "name": "Consumer Electronics Pack",
+      "base_unit_cost": 48.0,
+      "holding_cost": 1.10,
+      "backorder_penalty": 55.0,
+      "volume": 1.8,
+      "safety_stock": 20.0,
+      "initial_inventory": 45.0,
+      "base_moq": 24.0,
+      "in_transit": [30.0, 30.0],
+      "demand": [35.0, 38.0, 40.0, 42.0, 40.0, 44.0, 46.0, 52.0, 65.0, 72.0, 68.0, 48.0]
+    },
+    {
+      "id": "SKU-02",
+      "name": "Home Kitchen Appliance",
+      "base_unit_cost": 36.0,
+      "holding_cost": 0.85,
+      "backorder_penalty": 42.0,
+      "volume": 2.4,
+      "safety_stock": 18.0,
+      "initial_inventory": 40.0,
+      "base_moq": 20.0,
+      "in_transit": [25.0, 25.0],
+      "demand": [28.0, 30.0, 32.0, 34.0, 35.0, 36.0, 38.0, 44.0, 56.0, 60.0, 54.0, 38.0]
+    },
+    {
+      "id": "SKU-03",
+      "name": "Industrial Fastener Kit",
+      "base_unit_cost": 14.0,
+      "holding_cost": 0.35,
+      "backorder_penalty": 18.0,
+      "volume": 0.8,
+      "safety_stock": 35.0,
+      "initial_inventory": 85.0,
+      "base_moq": 40.0,
+      "in_transit": [60.0, 60.0],
+      "demand": [65.0, 68.0, 70.0, 72.0, 74.0, 76.0, 80.0, 92.0, 110.0, 115.0, 105.0, 78.0]
+    },
+    {
+      "id": "SKU-04",
+      "name": "Modular Packaging Unit",
+      "base_unit_cost": 12.0,
+      "holding_cost": 0.40,
+      "backorder_penalty": 15.0,
+      "volume": 1.2,
+      "safety_stock": 30.0,
+      "initial_inventory": 70.0,
+      "base_moq": 36.0,
+      "in_transit": [50.0, 50.0],
+      "demand": [55.0, 56.0, 58.0, 60.0, 62.0, 64.0, 68.0, 78.0, 95.0, 100.0, 90.0, 65.0]
+    },
+    {
+      "id": "SKU-05",
+      "name": "Precision Sensor Module",
+      "base_unit_cost": 42.0,
+      "holding_cost": 0.95,
+      "backorder_penalty": 48.0,
+      "volume": 1.0,
+      "safety_stock": 15.0,
+      "initial_inventory": 35.0,
+      "base_moq": 20.0,
+      "in_transit": [20.0, 20.0],
+      "demand": [24.0, 25.0, 26.0, 28.0, 28.0, 30.0, 32.0, 38.0, 48.0, 52.0, 46.0, 32.0]
+    },
+    {
+      "id": "SKU-06",
+      "name": "Power Adapter Assembly",
+      "base_unit_cost": 22.0,
+      "holding_cost": 0.55,
+      "backorder_penalty": 26.0,
+      "volume": 1.5,
+      "safety_stock": 25.0,
+      "initial_inventory": 55.0,
+      "base_moq": 30.0,
+      "in_transit": [40.0, 40.0],
+      "demand": [44.0, 46.0, 48.0, 50.0, 52.0, 54.0, 56.0, 64.0, 78.0, 84.0, 76.0, 55.0]
+    }
+  ]
+}

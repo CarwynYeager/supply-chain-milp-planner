@@ -1,0 +1,177 @@
+// ============================================================================
+// Supply Chain MILP Planner — Power BI Model & DAX Measures
+// Source: data/powerbi_star_schema/*.csv (or SQLite data/warehouse_sop.db)
+// ============================================================================
+
+// 0. CALCULATED BRIDGE TABLE (Create in Power BI Desktop -> Modeling -> New Table)
+// Links 1:* to dim_sku[cluster_id], fact_forecast[cluster_id],
+// fact_weekly_inventory[cluster_id], and fact_purchase_orders[sku_id].
+dim_cluster =
+SUMMARIZE (
+    dim_sku,
+    dim_sku[cluster_id],
+    "Cluster SKUs", COUNTROWS ( dim_sku ),
+    "Cluster Base Unit Cost ($)", AVERAGE ( dim_sku[base_unit_cost] ),
+    "Cluster Unit Volume (m3)", AVERAGE ( dim_sku[unit_volume_m3] ),
+    "Cluster Safety Stock", AVERAGE ( dim_sku[safety_stock] ),
+    "Cluster Base MOQ", AVERAGE ( dim_sku[base_moq] )
+)
+
+// ============================================================================
+// 1. PROCUREMENT COST & SAVINGS
+// ============================================================================
+
+Purchase Spend ($) =
+COALESCE ( SUM ( fact_purchase_orders[purchase_spend] ), 0 )
+
+Fixed Order Cost ($) =
+COALESCE ( SUM ( fact_purchase_orders[fixed_cost] ), 0 )
+
+Total Procurement Spend ($) =
+[Purchase Spend ($)] + [Fixed Order Cost ($)]
+
+Baseline Procurement Spend ($) =
+CALCULATE (
+    [Total Procurement Spend ($)],
+    REMOVEFILTERS ( dim_scenario ),
+    dim_scenario[scenario_id] = "SCEN_BASE"
+)
+
+Procurement Savings ($) =
+[Baseline Procurement Spend ($)] - [Total Procurement Spend ($)]
+
+Procurement Savings (%) =
+DIVIDE ( [Procurement Savings ($)], [Baseline Procurement Spend ($)], 0 )
+
+// ============================================================================
+// 2. SERVICE, ORDERS & WAREHOUSE CAPACITY
+// ============================================================================
+
+Total PO Lines =
+COUNTROWS ( fact_purchase_orders )
+
+Total Ordered Units =
+COALESCE ( SUM ( fact_purchase_orders[order_qty] ), 0 )
+
+Avg Cost per PO Line ($) =
+DIVIDE ( [Total Procurement Spend ($)], [Total PO Lines], 0 )
+
+Supplier Spend Share (%) =
+DIVIDE (
+    [Purchase Spend ($)],
+    CALCULATE ( [Purchase Spend ($)], ALLSELECTED ( dim_supplier ) ),
+    0
+)
+
+Total Backorder Units =
+COALESCE ( SUM ( fact_weekly_inventory[backorder_qty] ), 0 )
+
+// warehouse_used_m3 is repeated across all 6 clusters in the same (scenario, week).
+// Use MAX per week (never SUM across clusters) to avoid 6x double-counting.
+Weekly Warehouse Used (m3) =
+MAXX (
+    VALUES ( dim_calendar[week_id] ),
+    CALCULATE ( MAX ( fact_weekly_inventory[warehouse_used_m3] ) )
+)
+
+Peak Warehouse Used (m3) =
+MAXX (
+    VALUES ( dim_calendar[week_id] ),
+    CALCULATE ( MAX ( fact_weekly_inventory[warehouse_used_m3] ) )
+)
+
+Warehouse Capacity (m3) =
+MAX ( dim_scenario[w_max_m3] )
+
+Peak Warehouse Utilization (%) =
+DIVIDE ( [Peak Warehouse Used (m3)], [Warehouse Capacity (m3)], 0 )
+
+High Util Weeks (>=75%) =
+COUNTROWS (
+    FILTER (
+        VALUES ( dim_calendar[week_id] ),
+        DIVIDE (
+            CALCULATE ( MAX ( fact_weekly_inventory[warehouse_used_m3] ) ),
+            [Warehouse Capacity (m3)],
+            0
+        ) >= 0.75
+    )
+)
+
+Peak Mid-Week Receipt (m3) =
+MAXX (
+    VALUES ( dim_calendar[week_id] ),
+    CALCULATE ( SUM ( fact_weekly_inventory[midweek_receipt_vol] ) )
+)
+
+// ============================================================================
+// 3. WORKING CAPITAL & CASH CONVERSION CYCLE (CFO METRICS)
+// ============================================================================
+
+Avg Working Capital ($) =
+AVERAGEX (
+    VALUES ( dim_calendar[week_id] ),
+    CALCULATE ( SUM ( fact_weekly_inventory[working_capital_usd] ) )
+)
+
+Avg Weekly Shipped COGS ($) =
+AVERAGEX (
+    VALUES ( dim_calendar[week_id] ),
+    CALCULATE ( SUM ( fact_weekly_inventory[shipped_cogs_usd] ) )
+)
+
+WOS (Weeks of Supply) =
+DIVIDE ( [Avg Working Capital ($)], [Avg Weekly Shipped COGS ($)], 0 )
+
+Annualized Inventory Turnover =
+DIVIDE ( 52, [WOS (Weeks of Supply)], 0 )
+
+DIO (Days) =
+[WOS (Weeks of Supply)] * 7
+
+DPO (Days) =
+DIVIDE (
+    SUMX (
+        fact_purchase_orders,
+        fact_purchase_orders[purchase_spend] * RELATED ( dim_supplier[payment_terms_days] )
+    ),
+    [Purchase Spend ($)],
+    0
+)
+
+CCC Proxy (Days) =
+[DIO (Days)] - [DPO (Days)]
+
+// ============================================================================
+// 4. DEMAND HISTORY & FORECAST ACCURACY
+// ============================================================================
+
+Actual Demand (Units) =
+COALESCE ( SUM ( fact_demand_history[actual_demand] ), 0 )
+
+Historical Revenue ($) =
+SUMX (
+    fact_demand_history,
+    fact_demand_history[actual_demand] * fact_demand_history[unit_price]
+)
+
+Point Forecast (Units) =
+COALESCE ( SUM ( fact_forecast[point_forecast] ), 0 )
+
+Cost-Aware Demand (Units) =
+COALESCE ( SUM ( fact_forecast[cost_aware_demand] ), 0 )
+
+Forecast Abs Error =
+SUMX (
+    VALUES ( dim_calendar[week_id] ),
+    ABS ( [Point Forecast (Units)] - [Actual Demand (Units)] )
+)
+
+WAPE (%) =
+DIVIDE ( [Forecast Abs Error], [Actual Demand (Units)], 0 )
+
+Forecast Bias (%) =
+DIVIDE ( [Point Forecast (Units)] - [Actual Demand (Units)], [Actual Demand (Units)], 0 )
+
+Demand Fill Rate (%) =
+1 - DIVIDE ( SUM ( fact_weekly_inventory[unmet_demand_qty] ), SUM ( fact_weekly_inventory[demand_qty] ), 0 )

@@ -1,0 +1,494 @@
+import copy
+import json
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+
+DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "supply_chain_dataset.json"
+SAFETY_PENALTY_MULT = 3.0
+_SOLVE_CACHE: dict[tuple[str, float, float], dict] = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def _is_int(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_num(v: object) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(float(v))
+
+
+def _nonneg_list(seq: object, min_len: int = 0) -> bool:
+    return isinstance(seq, list) and len(seq) >= min_len and all(_is_num(v) and float(v) >= 0 for v in (seq[:min_len] if min_len else seq))
+
+
+def _clone(res: dict) -> dict:
+    return {k: (v.copy() if isinstance(v, (np.ndarray, list, dict)) else v) for k, v in res.items()}
+
+
+def _fail(status: int, message: str, dt: float) -> dict:
+    return {"success": False, "optimal": False, "status": status, "message": message, "solve_time_sec": float(dt), **{k: None for k in ("total_cost", "fill_rate", "total_orders", "peak_warehouse", "holding_cost", "safety_stock_penalty", "avg_working_capital", "avg_wos", "inventory_turnover", "sku_fill_rates", "sku_stockout_weeks", "supplier_capacity_util", "supplier_weekly_util", "weekly_cash_outflow", "post_horizon_payables")}}
+
+
+def load_sc_data(path: Path = DATA_PATH) -> dict:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def validate_sc_data(data: dict) -> tuple[bool, str]:
+    if not isinstance(data, dict) or any(k not in data for k in ("horizon", "warehouse_capacity", "suppliers", "skus")):
+        return False, "JSON must be an object with horizon, warehouse_capacity, suppliers, and skus."
+    if not _is_int(data["horizon"]) or not _is_num(data["warehouse_capacity"]) or int(data["horizon"]) < 2 or float(data["warehouse_capacity"]) <= 0:
+        return False, "'horizon' must be integer >= 2 and 'warehouse_capacity' must be > 0."
+    for opt_b in ("joint_replenishment", "end_of_horizon_safety", "enforce_peak_receipt_cap", "integer_orders"):
+        if opt_b in data and data[opt_b] is not None and not isinstance(data[opt_b], bool):
+            return False, f"'{opt_b}' must be a boolean."
+    for opt_pos in ("weekly_budget", "total_budget"):
+        if opt_pos in data and data[opt_pos] is not None and (not _is_num(data[opt_pos]) or float(data[opt_pos]) <= 0):
+            return False, f"'{opt_pos}' must be a positive number."
+    horizon, w_cap, suppliers, skus = int(data["horizon"]), float(data["warehouse_capacity"]), data["suppliers"], data["skus"]
+    if not isinstance(suppliers, list) or not suppliers or not isinstance(skus, list) or not skus:
+        return False, "'suppliers' and 'skus' must be non-empty lists."
+
+    sup_req = ("id", "name", "lead_time", "price_multiplier", "fixed_order_cost", "moq_multiplier", "weekly_capacity")
+    sup_ids: set[str] = set()
+    for sup in suppliers:
+        if not isinstance(sup, dict) or any(k not in sup for k in sup_req):
+            return False, f"Supplier missing required fields: {sup_req}."
+        sid = str(sup["id"]).strip()
+        if not sid or sid in sup_ids:
+            return False, f"Duplicate or empty supplier id: '{sup['id']}'."
+        sup_ids.add(sid)
+        if not _is_int(sup["lead_time"]) or int(sup["lead_time"]) < 0 or not _is_num(sup["price_multiplier"]) or float(sup["price_multiplier"]) <= 0:
+            return False, f"Supplier '{sid}' has invalid lead_time or price_multiplier."
+        if any(not _is_num(sup[f]) or float(sup[f]) < 0 for f in ("fixed_order_cost", "moq_multiplier")) or not _nonneg_list(sup["weekly_capacity"], horizon):
+            return False, f"Supplier '{sid}' has invalid costs, MOQ, or weekly_capacity."
+        if "line_order_cost" in sup and sup["line_order_cost"] is not None and (not _is_num(sup["line_order_cost"]) or float(sup["line_order_cost"]) < 0):
+            return False, f"Supplier '{sid}' has invalid line_order_cost."
+        if "payment_terms_days" in sup and sup["payment_terms_days"] is not None and (not _is_num(sup["payment_terms_days"]) or float(sup["payment_terms_days"]) < 0):
+            return False, f"Supplier '{sid}' has invalid payment_terms_days."
+
+    sku_req = ("id", "name", "base_unit_cost", "holding_cost", "backorder_penalty", "volume", "safety_stock", "initial_inventory", "base_moq", "demand")
+    sku_ids, init_vol = set(), 0.0
+    for sku in skus:
+        if not isinstance(sku, dict) or any(k not in sku for k in sku_req):
+            return False, f"SKU missing required fields: {sku_req}."
+        kid = str(sku["id"]).strip()
+        if not kid or kid in sku_ids:
+            return False, f"Duplicate or empty SKU id: '{sku['id']}'."
+        sku_ids.add(kid)
+        if any(not _is_num(sku[f]) or float(sku[f]) < 0 for f in sku_req[2:-1]) or not _nonneg_list(sku["demand"], horizon) or ("in_transit" in sku and not _nonneg_list(sku["in_transit"])):
+            return False, f"SKU '{kid}' has invalid numeric fields, demand, or in_transit."
+        if "pack_size" in sku and sku["pack_size"] is not None and (not _is_num(sku["pack_size"]) or float(sku["pack_size"]) <= 0):
+            return False, f"SKU '{kid}' has invalid pack_size."
+        if "initial_backorder" in sku and sku["initial_backorder"] is not None and (not _is_num(sku["initial_backorder"]) or float(sku["initial_backorder"]) < 0):
+            return False, f"SKU '{kid}' has invalid initial_backorder."
+        if float(sku["backorder_penalty"]) + 1e-9 < (SAFETY_PENALTY_MULT - 1.0) * float(sku["holding_cost"]):
+            return False, f"SKU '{kid}' backorder_penalty must be >= {(SAFETY_PENALTY_MULT - 1.0):.1f} * holding_cost to prevent simultaneous inventory/backorder inflation."
+        init_vol += float(sku["volume"]) * float(sku["initial_inventory"])
+    return (False, f"Initial inventory volume ({init_vol:.2f}) exceeds warehouse_capacity ({w_cap:.2f}).") if init_vol > w_cap + 1e-6 else (True, "")
+
+
+def extract_arrays(data: dict) -> dict:
+    T, suppliers, skus = int(data["horizon"]), data["suppliers"], data["skus"]
+    S, N = len(suppliers), len(skus)
+    in_transit = np.zeros((N, T), dtype=float)
+    for i, sku in enumerate(skus):
+        if it := sku.get("in_transit", []):
+            m = min(len(it), T)
+            in_transit[i, :m] = np.asarray(it[:m], dtype=float)
+    return {
+        "S": S, "N": N, "T": T, "w_max": float(data["warehouse_capacity"]),
+        "joint_replenishment": bool(data.get("joint_replenishment", False)),
+        "end_of_horizon_safety": bool(data.get("end_of_horizon_safety", False)),
+        "enforce_peak_receipt_cap": bool(data.get("enforce_peak_receipt_cap", False)),
+        "integer_orders": bool(data.get("integer_orders", False)),
+        "weekly_budget": None if data.get("weekly_budget") is None else float(data["weekly_budget"]),
+        "total_budget": None if data.get("total_budget") is None else float(data["total_budget"]),
+        "leads": [int(s["lead_time"]) for s in suppliers],
+        "p_mults": np.array([float(s["price_multiplier"]) for s in suppliers]),
+        "k_costs": np.array([float(s["fixed_order_cost"]) for s in suppliers]),
+        "line_costs": np.array([float(s.get("line_order_cost", 0.0) or 0.0) for s in suppliers]),
+        "moq_mults": np.array([float(s["moq_multiplier"]) for s in suppliers]),
+        "payment_terms": np.array([float(s.get("payment_terms_days", 0.0) or 0.0) for s in suppliers], dtype=float),
+        "caps": np.array([s["weekly_capacity"][:T] for s in suppliers], dtype=float),
+        "pack_sizes": np.array([float(k["pack_size"]) if k.get("pack_size") not in (None, 0, 0.0) else 0.0 for k in skus]),
+        **{k: np.array([float(s[f]) for s in skus]) for k, f in [("base_costs", "base_unit_cost"), ("base_moqs", "base_moq"), ("inits", "initial_inventory"), ("safeties", "safety_stock"), ("h_costs", "holding_cost"), ("b_pens", "backorder_penalty"), ("vols", "volume")]},
+        "init_bo": np.array([float(s.get("initial_backorder", 0.0) or 0.0) for s in skus], dtype=float),
+        "demands": np.array([k["demand"][:T] for k in skus], dtype=float), "in_transit": in_transit,
+    }
+
+
+def is_plan_feasible(plan: dict) -> bool:
+    return bool(
+        plan.get("warehouse_ok", False)
+        and plan.get("peak_receipt_ok", False)
+        and plan.get("supplier_cap_ok", False)
+        and plan.get("moq_ok", False)
+        and plan.get("end_inv_ok", False)
+        and plan.get("budget_ok", False)
+        and plan.get("pack_ok", False)
+    )
+
+
+def evaluate_plan(data: dict, q: np.ndarray, arrays: dict | None = None) -> dict:
+    a = extract_arrays(data) if arrays is None else arrays
+    S, N, T, w_max = a["S"], a["N"], a["T"], a["w_max"]
+    q_arr, valid = np.asarray(q, dtype=float).reshape((S, N, T)), np.zeros((S, N, T), dtype=bool)
+    arrivals = a["in_transit"].copy()
+    for s_idx, lead in enumerate(a["leads"]):
+        if lead < T:
+            valid[s_idx, :, : T - lead] = True
+            arrivals[:, lead:] += q_arr[s_idx, :, : T - lead]
+    q_eff = np.where(valid, q_arr, 0.0)
+    delta = (q_eff > 1e-6).astype(int)
+    net_inv = (a["inits"] - a["init_bo"])[:, None] + np.cumsum(arrivals - a["demands"], axis=1)
+    inv, bo = np.maximum(0.0, net_inv), np.maximum(0.0, -net_inv)
+    ss_short = np.maximum(0.0, a["safeties"][:, None] - inv)
+    q_cost = q_eff * (a["p_mults"][:, None] * a["base_costs"][None, :])[:, :, None]
+    pc = float(np.sum(q_cost))
+    if a["joint_replenishment"]:
+        z = (np.sum(delta, axis=1) > 0).astype(int)
+        fc = float(np.sum(z * a["k_costs"][:, None]) + np.sum(delta * a["line_costs"][:, None, None]))
+        wk_fc = np.sum(z * a["k_costs"][:, None], axis=0) + np.sum(delta * a["line_costs"][:, None, None], axis=(0, 1))
+    else:
+        z = None
+        fc = float(np.sum(delta * a["k_costs"][:, None, None]))
+        wk_fc = np.sum(delta * a["k_costs"][:, None, None], axis=(0, 1))
+    weekly_spend = (np.sum(q_cost, axis=(0, 1)) + wk_fc).tolist()
+    hc = float(np.sum(inv * a["h_costs"][:, None]))
+    bc = float(np.sum(bo * a["b_pens"][:, None]))
+    sc = float(np.sum(ss_short * (SAFETY_PENALTY_MULT * a["h_costs"])[:, None]))
+    wh_u = (a["vols"] @ inv).tolist()
+    pre_demand_inv = np.empty((N, T), dtype=float)
+    for t in range(T):
+        pre_demand_inv[:, t] = (np.maximum(0.0, a["inits"]) if t == 0 else inv[:, t - 1]) + arrivals[:, t]
+    midweek_receipt_vol = (a["vols"] @ pre_demand_inv).tolist()
+    peak_midweek_receipt = float(max(midweek_receipt_vol)) if midweek_receipt_vol else 0.0
+    in_transit_weekly_val = []
+    for t in range(T):
+        qty_it = np.sum(a["in_transit"][:, t + 1 :], axis=1) if t + 1 < T else np.zeros(N, dtype=float)
+        for s_idx, lead in enumerate(a["leads"]):
+            for tau in range(t + 1):
+                if tau + lead > t:
+                    qty_it += q_eff[s_idx, :, tau]
+        in_transit_weekly_val.append(float(np.dot(a["base_costs"], qty_it)))
+    avg_in_transit_capital = float(np.mean(in_transit_weekly_val)) if T > 0 else 0.0
+    weekly_inv_val = a["base_costs"] @ inv
+    avg_working_capital = float(np.mean(weekly_inv_val)) if T > 0 else 0.0
+    tot_q_sku = np.sum(q_eff, axis=(0, 2))
+    tot_spend_sku = np.sum(q_cost, axis=(0, 2))
+    actual_unit_costs = np.where(tot_q_sku > 1e-6, tot_spend_sku / np.maximum(tot_q_sku, 1e-12), a["base_costs"])
+    actual_spend_avg_working_capital = float(np.mean(actual_unit_costs @ inv)) if T > 0 else 0.0
+    valuation_gap_pct = float((actual_spend_avg_working_capital - avg_working_capital) / avg_working_capital * 100.0) if avg_working_capital > 1e-12 else 0.0
+    unmet = np.minimum(a["demands"], bo)
+    prev_bo_mat = np.concatenate([a["init_bo"][:, None], bo[:, :-1]], axis=1)
+    shipped = np.maximum(a["demands"] + prev_bo_mat - bo, 0.0)
+    avg_weekly_fulfilled_cogs = float(np.mean(a["base_costs"] @ shipped)) if T > 0 else 0.0
+    avg_wos = float(avg_working_capital / avg_weekly_fulfilled_cogs) if avg_weekly_fulfilled_cogs > 1e-12 else 0.0
+    inventory_turnover = float(52.0 / avg_wos) if avg_wos > 1e-12 else 0.0
+    dio_days = float(avg_wos * 7.0)
+    spend_per_sup = np.sum(q_cost, axis=(1, 2))
+    tot_purchase_spend = float(np.sum(spend_per_sup))
+    dpo_days = float(np.dot(spend_per_sup, a["payment_terms"]) / tot_purchase_spend) if tot_purchase_spend > 1e-12 else 0.0
+    ccc_proxy_days = float(dio_days - dpo_days)
+    sup_u, tot_d = np.sum(q_eff, axis=1), float(np.sum(a["demands"]))
+    fill = max(0.0, min(1.0, 1.0 - float(np.sum(unmet)) / tot_d)) if tot_d > 0 else 1.0
+    sku_dem = np.sum(a["demands"], axis=1)
+    sku_unmet = np.sum(unmet, axis=1)
+    sku_fill_rates = np.where(sku_dem > 1e-9, np.clip(1.0 - sku_unmet / np.maximum(sku_dem, 1e-9), 0.0, 1.0), 1.0)
+    sku_stockout_weeks = np.sum(bo > 1e-6, axis=1).astype(int)
+    sup_cap_tot = np.sum(a["caps"], axis=1)
+    sup_used_tot = np.sum(sup_u, axis=1)
+    supplier_capacity_util = np.where(sup_cap_tot > 1e-9, sup_used_tot / np.maximum(sup_cap_tot, 1e-9), 0.0)
+    supplier_weekly_util = np.where(a["caps"] > 1e-9, sup_u / np.maximum(a["caps"], 1e-9), 0.0)
+    sup_wk_purchase = np.sum(q_cost, axis=1)
+    if a["joint_replenishment"]:
+        sup_wk_fixed = (np.any(delta, axis=1) * a["k_costs"][:, None]) + np.sum(delta, axis=1) * a["line_costs"][:, None]
+    else:
+        sup_wk_fixed = np.sum(delta, axis=1) * a["k_costs"][:, None]
+    weekly_cash_outflow = np.zeros(T, dtype=float)
+    post_horizon_payables = 0.0
+    for s_idx in range(S):
+        lag_wks = int(round(float(a["payment_terms"][s_idx]) / 7.0))
+        for t_idx in range(T):
+            amt = float(sup_wk_purchase[s_idx, t_idx] + sup_wk_fixed[s_idx, t_idx])
+            if amt <= 0.0:
+                continue
+            pay_t = t_idx + lag_wks
+            if 0 <= pay_t < T:
+                weekly_cash_outflow[pay_t] += amt
+            else:
+                post_horizon_payables += amt
+    tot_d_val = float(np.sum(a["base_costs"][:, None] * a["demands"]))
+    unmet_val = float(np.sum(a["base_costs"][:, None] * unmet))
+    value_fill_rate = max(0.0, min(1.0, 1.0 - unmet_val / tot_d_val)) if tot_d_val > 0 else 1.0
+    moq_mat = a["moq_mults"][:, None] * a["base_moqs"][None, :]
+    end_inv_ok = bool((not a["end_of_horizon_safety"]) or np.all(inv[:, -1] >= a["safeties"] - 1e-6))
+    peak_receipt_ok = bool((not a["enforce_peak_receipt_cap"]) or all(u <= w_max + 1e-6 for u in midweek_receipt_vol))
+    budget_ok = bool((a["weekly_budget"] is None or all(sp <= a["weekly_budget"] + 1e-4 for sp in weekly_spend)) and (a["total_budget"] is None or (pc + fc) <= a["total_budget"] + 1e-4))
+    pack_ok = bool(all(np.all((q_eff[:, i, :] <= 1e-6) | (np.abs(q_eff[:, i, :] / ps - np.round(q_eff[:, i, :] / ps)) <= 1e-4)) for i, ps in enumerate(a["pack_sizes"]) if ps > 0.0))
+    if a["integer_orders"]:
+        pack_ok = pack_ok and bool(np.all((q_eff <= 1e-6) | (np.abs(q_eff - np.round(q_eff)) <= 1e-4)))
+    return {
+        "q": q_eff, "delta": delta, "inventory": inv, "backorder": bo, "safety_shortfall": ss_short,
+        "warehouse_usage": wh_u, "midweek_receipt_volume": midweek_receipt_vol, "peak_midweek_receipt": peak_midweek_receipt,
+        "supplier_usage": sup_u, "weekly_spend": weekly_spend, "purchase_cost": pc, "fixed_order_cost": fc,
+        "holding_cost": hc, "backorder_cost": bc, "safety_stock_penalty": sc, "total_cost": float(pc + fc + hc + bc + sc),
+        "avg_working_capital": avg_working_capital, "actual_spend_avg_working_capital": actual_spend_avg_working_capital,
+        "valuation_gap_pct": valuation_gap_pct, "avg_in_transit_capital": avg_in_transit_capital,
+        "avg_wos": avg_wos, "inventory_turnover": inventory_turnover,
+        "dio_days": dio_days, "dpo_days": dpo_days, "ccc_proxy_days": ccc_proxy_days,
+        "weekly_cash_outflow": weekly_cash_outflow.tolist(), "post_horizon_payables": float(post_horizon_payables),
+        "total_orders": int(np.sum(delta)), "total_po_shipments": int(np.sum(z)) if z is not None else int(np.sum(delta)),
+        "orders_per_supplier": {data["suppliers"][s]["id"]: int(np.sum(delta[s])) for s in range(S)},
+        "fill_rate": float(fill), "value_fill_rate": float(value_fill_rate),
+        "sku_fill_rates": sku_fill_rates, "sku_stockout_weeks": sku_stockout_weeks,
+        "supplier_capacity_util": supplier_capacity_util, "supplier_weekly_util": supplier_weekly_util,
+        "peak_warehouse": float(max(wh_u)) if wh_u else 0.0,
+        "warehouse_ok": all(u <= w_max + 1e-6 for u in wh_u), "peak_receipt_ok": peak_receipt_ok,
+        "supplier_cap_ok": bool(np.all(sup_u <= a["caps"] + 1e-6)),
+        "moq_ok": bool(np.all((q_eff <= 1e-6) | (q_eff >= moq_mat[:, :, None] - 1e-6))),
+        "end_inv_ok": end_inv_ok, "budget_ok": budget_ok, "pack_ok": pack_ok,
+    }
+
+
+def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, use_cache: bool = True) -> dict:
+    key = (json.dumps(data, sort_keys=True, separators=(",", ":")), float(mip_rel_gap)) if use_cache else None
+    if key is not None:
+        with _CACHE_LOCK:
+            if key in _SOLVE_CACHE:
+                return _clone(_SOLVE_CACHE[key])
+
+    from scipy.optimize import Bounds, LinearConstraint, milp
+    from scipy.sparse import csc_matrix
+
+    t0, a = time.perf_counter(), extract_arrays(data)
+    S, N, T, w_max = a["S"], a["N"], a["T"], a["w_max"]
+    n_q, n_inv = S * N * T, N * T
+    joint_rep = a["joint_replenishment"]
+    pack_skus = [i for i, ps in enumerate(a["pack_sizes"]) if ps > 0.0]
+    pack_idx = {i: idx for idx, i in enumerate(pack_skus)}
+    n_z = (S * T) if joint_rep else 0
+    n_pack = S * len(pack_skus) * T
+    off_d, off_inv, off_bo, off_ss = n_q, 2 * n_q, 2 * n_q + n_inv, 2 * n_q + 2 * n_inv
+    off_z = 2 * n_q + 3 * n_inv
+    off_pack = off_z + n_z
+    n_vars = off_pack + n_pack
+    c, lb, ub, integrality = np.zeros(n_vars), np.zeros(n_vars), np.full(n_vars, np.inf), np.zeros(n_vars, dtype=int)
+    integrality[off_d : off_d + n_q] = 1
+    if a["integer_orders"]:
+        integrality[:n_q] = 1
+    if joint_rep:
+        integrality[off_z : off_z + n_z] = 1
+    if n_pack > 0:
+        integrality[off_pack : off_pack + n_pack] = 1
+    rows, cols, vals, lb_c, ub_c, rid = [], [], [], [], [], 0
+
+    def add(cl: list[int], vl: list[float], lo: float, hi: float) -> None:
+        nonlocal rid
+        rows.extend([rid] * len(cl))
+        cols.extend(cl)
+        vals.extend(vl)
+        lb_c.append(lo)
+        ub_c.append(hi)
+        rid += 1
+
+    if joint_rep:
+        for s, lead in enumerate(a["leads"]):
+            for t in range(T):
+                iz = off_z + s * T + t
+                c[iz] = a["k_costs"][s]
+                ub[iz] = 0.0 if t + lead >= T else 1.0
+
+    for s, lead in enumerate(a["leads"]):
+        for i in range(N):
+            uc, moq = a["base_costs"][i] * a["p_mults"][s], a["base_moqs"][i] * a["moq_mults"][s]
+            need = float(np.sum(a["demands"][i]) + a["safeties"][i] + a["init_bo"][i] - a["inits"][i] - np.sum(a["in_transit"][i]))
+            ps = float(a["pack_sizes"][i])
+            for t in range(T):
+                iq, id_, arr = (s * N + i) * T + t, off_d + (s * N + i) * T + t, t + lead
+                c[iq], c[id_] = uc, a["line_costs"][s] if joint_rep else a["k_costs"][s]
+                ip = off_pack + (s * len(pack_skus) + pack_idx[i]) * T + t if ps > 0.0 else -1
+                if arr >= T:
+                    ub[iq] = ub[id_] = 0.0
+                    if ip >= 0:
+                        ub[ip] = 0.0
+                else:
+                    cap_t = a["caps"][s, t]
+                    ub[iq], ub[id_] = cap_t, 1.0
+                    raw_m = max(need, float(np.sum(a["demands"][i, arr:]) + a["safeties"][i] + a["init_bo"][i]), moq)
+                    if ps > 0.0:
+                        raw_m = float(np.ceil((raw_m - 1e-9) / ps) * ps)
+                        max_cap = float(np.floor(cap_t / ps + 1e-9) * ps)
+                        big_m = min(max_cap, raw_m)
+                    else:
+                        big_m = min(cap_t, raw_m)
+                    add([id_, iq], [moq, -1.0], -np.inf, 0.0)
+                    add([iq, id_], [1.0, -big_m], -np.inf, 0.0)
+                    if joint_rep:
+                        add([id_, off_z + s * T + t], [1.0, -1.0], -np.inf, 0.0)
+                    if ip >= 0:
+                        ub[ip] = float(np.floor(cap_t / ps + 1e-9))
+                        add([iq, ip], [1.0, -ps], 0.0, 0.0)
+
+    for i in range(N):
+        for t in range(T):
+            ii, ib, iss = off_inv + i * T + t, off_bo + i * T + t, off_ss + i * T + t
+            c[ii], c[ib], c[iss] = a["h_costs"][i], a["b_pens"][i], SAFETY_PENALTY_MULT * a["h_costs"][i]
+            if a["end_of_horizon_safety"] and t == T - 1:
+                lb[ii] = max(lb[ii], a["safeties"][i])
+                ub[ib] = 0.0
+            rc, rv = [ii, ib], [1.0, -1.0]
+            rhs = -a["demands"][i, t] + a["in_transit"][i, t] + (a["inits"][i] - a["init_bo"][i] if t == 0 else 0.0)
+            if t > 0:
+                rc.extend([ii - 1, ib - 1])
+                rv.extend([-1.0, 1.0])
+            for s, lead in enumerate(a["leads"]):
+                if t - lead >= 0:
+                    rc.append((s * N + i) * T + (t - lead))
+                    rv.append(-1.0)
+            add(rc, rv, rhs, rhs)
+            add([ii, iss], [1.0, 1.0], a["safeties"][i], np.inf)
+
+    vols = a["vols"].tolist()
+    for t in range(T):
+        add([off_inv + i * T + t for i in range(N)], vols, -np.inf, w_max)
+    if a["enforce_peak_receipt_cap"]:
+        for t in range(T):
+            if t == 0:
+                fixed_vol = float(np.dot(a["vols"], np.maximum(0.0, a["inits"]) + a["in_transit"][:, 0]))
+                cl_0 = [(s * N + i) * T for s, lead in enumerate(a["leads"]) if lead == 0 for i in range(N)]
+                vl_0 = [vols[i] for s, lead in enumerate(a["leads"]) if lead == 0 for i in range(N)]
+                if cl_0:
+                    add(cl_0, vl_0, -np.inf, w_max - fixed_vol)
+                elif fixed_vol > w_max + 1e-6:
+                    return _fail(-1, "Initial inventory plus week-1 in-transit receipts exceed warehouse_capacity.", time.perf_counter() - t0)
+            else:
+                fixed_vol = float(np.dot(a["vols"], a["in_transit"][:, t]))
+                cl_t = [off_inv + i * T + (t - 1) for i in range(N)]
+                vl_t = list(vols)
+                for s, lead in enumerate(a["leads"]):
+                    if t - lead >= 0:
+                        cl_t.extend([(s * N + i) * T + (t - lead) for i in range(N)])
+                        vl_t.extend(vols)
+                add(cl_t, vl_t, -np.inf, w_max - fixed_vol)
+    for s in range(S):
+        for t in range(T):
+            add([(s * N + i) * T + t for i in range(N)], [1.0] * N, -np.inf, a["caps"][s, t])
+
+    if a["weekly_budget"] is not None or a["total_budget"] is not None:
+        all_cols, all_vals = [], []
+        for t in range(T):
+            w_cols, w_vals = [], []
+            for s in range(S):
+                if joint_rep:
+                    w_cols.append(off_z + s * T + t)
+                    w_vals.append(float(a["k_costs"][s]))
+                for i in range(N):
+                    w_cols.append((s * N + i) * T + t)
+                    w_vals.append(float(a["base_costs"][i] * a["p_mults"][s]))
+                    w_cols.append(off_d + (s * N + i) * T + t)
+                    w_vals.append(float(a["line_costs"][s] if joint_rep else a["k_costs"][s]))
+            if a["weekly_budget"] is not None:
+                add(w_cols, w_vals, -np.inf, float(a["weekly_budget"]))
+            if a["total_budget"] is not None:
+                all_cols.extend(w_cols)
+                all_vals.extend(w_vals)
+        if a["total_budget"] is not None:
+            add(all_cols, all_vals, -np.inf, float(a["total_budget"]))
+
+    res = milp(c=c, integrality=integrality, bounds=Bounds(lb, ub), constraints=LinearConstraint(csc_matrix((vals, (rows, cols)), shape=(rid, n_vars)), np.array(lb_c), np.array(ub_c)), options={"mip_rel_gap": mip_rel_gap, "time_limit": time_limit})
+    dt = time.perf_counter() - t0
+    if res.x is None:
+        return _fail(int(res.status), str(res.message), dt)
+    q_raw = res.x[:n_q].reshape((S, N, T))
+    d_raw = res.x[off_d : off_d + n_q].reshape((S, N, T))
+    m = evaluate_plan(data, np.where((d_raw > 0.5) & (q_raw > 1e-6), q_raw, 0.0), arrays=a)
+    if not is_plan_feasible(m):
+        return _fail(int(res.status), f"Solution violated operational constraints: {res.message}", dt)
+    out = {"success": True, "optimal": bool(res.success), "status": int(res.status), "message": str(res.message), "objective": float(res.fun), "solve_time_sec": float(dt), **m}
+    if key is not None and out["optimal"]:
+        with _CACHE_LOCK:
+            if len(_SOLVE_CACHE) >= 256:
+                _SOLVE_CACHE.pop(next(iter(_SOLVE_CACHE)))
+            _SOLVE_CACHE[key] = _clone(out)
+    return out
+
+
+def diagnose_infeasibility(data: dict, mip_rel_gap: float = 1e-2, time_limit: float = 5.0) -> list[str]:
+    checks: list[tuple[str, dict]] = []
+    if data.get("weekly_budget") is not None:
+        r = copy.deepcopy(data)
+        r["weekly_budget"] = None
+        checks.append(("weekly_budget", r))
+    if data.get("total_budget") is not None:
+        r = copy.deepcopy(data)
+        r["total_budget"] = None
+        checks.append(("total_budget", r))
+    if data.get("end_of_horizon_safety"):
+        r = copy.deepcopy(data)
+        r["end_of_horizon_safety"] = False
+        checks.append(("end_safety", r))
+    if data.get("enforce_peak_receipt_cap"):
+        r = copy.deepcopy(data)
+        r["enforce_peak_receipt_cap"] = False
+        checks.append(("peak_receipt", r))
+    if any(sku.get("pack_size") is not None for sku in data.get("skus", [])):
+        r = copy.deepcopy(data)
+        for sku in r["skus"]:
+            sku.pop("pack_size", None)
+        checks.append(("pack_size", r))
+    r_wh = copy.deepcopy(data)
+    r_wh["warehouse_capacity"] = max(float(data["warehouse_capacity"]) * 100.0, 1e9)
+    checks.append(("warehouse", r_wh))
+    r_sup = copy.deepcopy(data)
+    tot_req = sum(sum(float(d) for d in sku["demand"]) + float(sku["safety_stock"]) for sku in r_sup["skus"])
+    for sup in r_sup["suppliers"]:
+        sup["weekly_capacity"] = [max(float(c), tot_req) * 10.0 for c in sup["weekly_capacity"]]
+    checks.append(("supplier", r_sup))
+
+    with ThreadPoolExecutor(max_workers=min(len(checks), max(2, os.cpu_count() or 2))) as pool:
+        results = list(pool.map(lambda item: (item[0], solve_milp(item[1], mip_rel_gap=mip_rel_gap, time_limit=time_limit)), checks))
+
+    bottlenecks: list[str] = []
+    for kind, rel_res in results:
+        if not rel_res.get("success"):
+            continue
+        if kind == "weekly_budget":
+            peak_sp = float(max(rel_res.get("weekly_spend", [0.0])))
+            wb = float(data["weekly_budget"])
+            bottlenecks.append(f"weekly_budget ({wb:,.2f}) is too tight (relaxed peak spend {peak_sp:,.2f}, shortfall ~{max(0.0, peak_sp - wb):,.2f})")
+        elif kind == "total_budget":
+            tot_sp = float(rel_res.get("purchase_cost", 0.0) + rel_res.get("fixed_order_cost", 0.0))
+            tb = float(data["total_budget"])
+            bottlenecks.append(f"total_budget ({tb:,.2f}) is too tight (relaxed spend {tot_sp:,.2f}, shortfall ~{max(0.0, tot_sp - tb):,.2f})")
+        elif kind == "end_safety":
+            bottlenecks.append("end_of_horizon_safety cannot be satisfied within horizon/lead-time/capacity limits")
+        elif kind == "peak_receipt":
+            peak_mw = float(rel_res.get("peak_midweek_receipt", 0.0))
+            wh = float(data["warehouse_capacity"])
+            bottlenecks.append(f"enforce_peak_receipt_cap is too tight (mid-week receipt peaks at {peak_mw:,.1f} vs {wh:,.1f}, excess {max(0.0, peak_mw - wh):,.1f} m3)")
+        elif kind == "pack_size":
+            bottlenecks.append("case-pack lot multiple (pack_size) blocks a feasible order quantity")
+        elif kind == "warehouse":
+            peak_wh = float(rel_res.get("peak_warehouse", 0.0))
+            wh = float(data["warehouse_capacity"])
+            bottlenecks.append(f"warehouse_capacity ({wh:,.2f}) is too small (relaxed peak {peak_wh:,.1f}, excess {max(0.0, peak_wh - wh):,.1f} m3)")
+        elif kind == "supplier":
+            a_orig = extract_arrays(data)
+            sup_u = rel_res.get("supplier_usage")
+            max_shortfall, worst_wk = 0.0, 1
+            if sup_u is not None:
+                diff = sup_u - a_orig["caps"]
+                if np.max(diff) > 0:
+                    idx = np.unravel_index(int(np.argmax(diff)), diff.shape)
+                    max_shortfall, worst_wk = float(diff[idx]), int(idx[1]) + 1
+            bottlenecks.append(f"supplier weekly_capacity is insufficient (peak shortfall ~{max_shortfall:,.1f} units at Wk {worst_wk})")
+    if not bottlenecks:
+        bottlenecks.append("Multiple constraints jointly make the problem infeasible (e.g., lead time + initial inventory + capacity + end-of-horizon safety).")
+    return bottlenecks

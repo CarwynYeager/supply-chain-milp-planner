@@ -1,0 +1,301 @@
+# Multi-Period Supply Chain MILP Planner
+
+> **Live Demo:** [Launch Interactive Dashboard on Streamlit Cloud](https://supply-chain-milp-planner-hz9vmj4n3iggop6pm7sdsy.streamlit.app/) · **Positioning:** Tactical Planning & What-If Optimization Tool (MILP + Supply Chain KPIs + Excel `.xlsx` Export)
+
+An end-to-end **Mixed-Integer Linear Programming (MILP)** procurement, inventory, and multi-supplier allocation engine built with Python and the **HiGHS** solver (`scipy.optimize.milp`), benchmarked against an **Order-up-to Safety Stock Heuristic Baseline** and backed by automated stress-testing and an interactive **Streamlit + Plotly** decision dashboard.
+
+---
+
+## Dashboard Preview
+
+| 1. Executive KPIs & Cost Breakdown (Tab 1) | 2. Warehouse Capacity, PO Schedule & Excel Export (Tab 2) | 3. Rolling-Horizon & SKU-Level PO Plan (Tab 4) |
+| :---: | :---: | :---: |
+| ![Tab 1 KPI Overview](docs/images/tab1_kpi_overview.png) | ![Tab 2 Warehouse & Excel Export](docs/images/tab2_warehouse_po_excel.png) | ![Tab 4 Rolling-Horizon & SKU PO](docs/images/tab4_rolling_horizon_sku_po.png) |
+
+---
+
+## Executive Summary & Business Impact
+
+Manual spreadsheet planning typically relies on greedy *Order-up-to Safety Stock* replenishment rules: whenever projected inventory dips below safety stock, planners trigger an immediate order from the cheapest available supplier. While intuitive, this myopic rule ignores fixed ordering costs and fails to consolidate replenishment batches across time.
+
+On a 12-week, 6-SKU, 3-supplier supply chain network (`W_max = 1,800 m³` warehouse capacity), replacing the heuristic rule with a global MILP formulation delivers:
+
+- **23.44% Total Cost Reduction (`$29,528.89` saved):** Total 12-week operating cost drops from **`$125,951.08`** (Baseline) to **`$96,422.19`** (Optimal MILP).
+- **79.0% Order Consolidation (`62 -> 13` orders):** Fixed ordering costs fall by **`$29,120.00`** (`$36,360.00 -> $7,240.00`), trading a controlled increase in cycle-stock working capital (`1.76 wks` WOS / `29.49x` annualized turnover, still within `78.8%` peak warehouse utilization) for massive setup-cost savings and **`$4,149.44`** lower purchase spend.
+- **Planner-Ready Outputs & Operational KPIs:** Tracks **Average Working Capital Tied Up**, **Average Weeks of Supply (WOS)**, and **Annualized Inventory Turnover** alongside one-click **Export Procurement Plan (`.xlsx`)** (3 formatted sheets: *Executive KPIs*, *PO Schedule*, *Weekly Inventory & Capacity*).
+- **Resilience Under Shock & Rolling-Horizon Demand Uncertainty:** Saves **`21.78%`** under a `-50%` primary supplier capacity disruption and **`22.31%`** under a `+25%` peak demand surge; in 12-week out-of-sample retail rolling-horizon planning, weekly re-optimization cuts realized cost by **`20.54%`** (`$30,076.95`) while keeping peak warehouse usage feasible (`1,735.4 / 1,800 m³`).
+
+---
+
+## Architecture Pipeline
+
+```mermaid
+flowchart LR
+    A["Static Network Data<br/>(12 Weeks, 6 SKUs, 3 Suppliers)"] --> B["Order-up-to Safety Stock<br/>Heuristic Baseline"]
+    A --> C["MILP Formulation<br/>(scipy.optimize.milp / HiGHS)"]
+    C --> D["Global Optimal Plan<br/>(Orders, Inventory, Backorders)"]
+    B --> E["Quantitative Benchmark<br/>(% Cost Reduction & Order Count)"]
+    D --> E
+    D --> F["Stress-Test Suite<br/>(Disruption, Surge, Trade-Off)"]
+    E --> G["Streamlit + Plotly<br/>Interactive Dashboard"]
+    F --> G
+```
+
+---
+
+## Business Problem & Dataset Structure
+
+The planner coordinates replenishment over a **$T = 12$-week** horizon for **$N = 6$ SKUs** sourced from **$S = 3$ suppliers** with distinct cost, lead-time, and MOQ profiles, subject to a shared warehouse volume limit **$W_{\max} = 1,800\text{ m}^3$**.
+
+### Supplier Profiles (`data/supply_chain_dataset.json`)
+
+| Supplier ID | Tier | Lead Time (Weeks) | Price Multiplier | Fixed Order Cost | MOQ Multiplier | Weekly Capacity (Units) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `SUP-1` | Offshore Value | 2 | `1.00x` | `$600.00` | `1.5x` | `420` |
+| `SUP-2` | Regional Balanced | 1 | `1.12x` | `$320.00` | `1.0x` | `300` |
+| `SUP-3` | Express Local | 0 | `1.28x` | `$150.00` | `0.5x` | `200` |
+
+### SKU Portfolio (`N = 6`)
+
+| SKU ID | Description | Base Unit Cost | Holding Cost (`/wk`) | Backorder Penalty | Volume (`m³/unit`) | Safety Stock | Base MOQ |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `SKU-01` | Consumer Electronics Pack | `$48.00` | `$1.10` | `$55.00` | `1.8` | `20` | `24` |
+| `SKU-02` | Home Kitchen Appliance | `$36.00` | `$0.85` | `$42.00` | `2.4` | `18` | `20` |
+| `SKU-03` | Industrial Fastener Kit | `$14.00` | `$0.35` | `$18.00` | `0.8` | `35` | `40` |
+| `SKU-04` | Modular Packaging Unit | `$12.00` | `$0.40` | `$15.00` | `1.2` | `30` | `36` |
+| `SKU-05` | Precision Sensor Module | `$42.00` | `$0.95` | `$48.00` | `1.0` | `15` | `20` |
+| `SKU-06` | Power Adapter Assembly | `$22.00` | `$0.55` | `$26.00` | `1.5` | `25` | `30` |
+
+---
+
+## Mathematical Formulation
+
+### Sets & Decision Variables
+- Suppliers $s \in \{1,\dots,S\}$, SKUs $i \in \{1,\dots,N\}$, weeks $t \in \{1,\dots,T\}$.
+- $q_{s,i,t} \ge 0$: order quantity placed with supplier $s$ for SKU $i$ in week $t$ (arrives in week $t + \ell_s$).
+- $\delta_{s,i,t} \in \{0,1\}$: binary setup variable equal to $1$ if an order is placed ($q_{s,i,t} > 0$).
+- $I_{i,t} \ge 0$, $B_{i,t} \ge 0$: ending on-hand inventory and backorder level of SKU $i$ in week $t$.
+- $U_{i,t} \ge 0$: soft safety-stock shortfall below $S_i$ (penalized at $3 h_i$ per unit-week).
+
+### Objective Function
+$$\min \sum_{s,i,t} \left( c_{s,i} q_{s,i,t} + K_s \delta_{s,i,t} \right) + \sum_{i,t} \left( h_i I_{i,t} + p_i^{\text{bo}} B_{i,t} + 3 h_i U_{i,t} \right)$$
+
+### Core Operational Constraints
+1. **Inventory & Backorder Balance (with Lead Times $\ell_s$ and In-Transit Receipts $R_{i,t}$):**
+   $$I_{i,t} - B_{i,t} = I_{i,t-1} - B_{i,t-1} + R_{i,t} + \sum_{s: t - \ell_s \ge 1} q_{s,i,t-\ell_s} - D_{i,t}, \quad \forall i, t$$
+2. **Minimum Order Quantity (MOQ) & Big-$M$ Linking:**
+   $$\text{MOQ}_{s,i}\, \delta_{s,i,t} \le q_{s,i,t} \le C_{s,t}\, \delta_{s,i,t}, \quad \forall s, i, t$$
+   *(Orders with $t + \ell_s > T$ are fixed to $0$ so only deliveries arriving within the planning horizon are paid for.)*
+3. **Weekly Supplier Capacity:** $\sum_{i=1}^{N} q_{s,i,t} \le C_{s,t}, \quad \forall s, t$.
+4. **Shared Warehouse Volume Capacity:** $\sum_{i=1}^{N} v_i I_{i,t} \le W_{\max}, \quad \forall t$.
+5. **Soft Safety Stock Buffer:** $I_{i,t} + U_{i,t} \ge S_i, \quad \forall i, t$.
+
+### Model Assumptions
+- **Per-line Fixed Cost (Default):** Setup cost $K_s$ is incurred per `(supplier, SKU, week)` order line by default; enabling **Joint Replenishment** consolidates shared fixed costs across SKUs ordered from the same supplier in the same week.
+- **Horizon Boundary & End-of-Horizon Inventory (Default):** Orders with $t + \ell_s > T$ are excluded and terminal salvage value is zero by default; enabling **Enforce Ending Inventory >= Safety Stock** preserves end-of-horizon buffer stock and disallows terminal backorders.
+- **Optional Operational Policies & Dynamic Units:** Case-pack lot multiples (`pack_size`), weekly/total spend budget caps, **Mid-Week Receipt Cap** ($I_{t-1} + \text{arrivals} \le W_{\max}$), and custom `currency_unit` / `volume_unit` metadata in uploaded JSON datasets are supported (all optional policy constraints default to OFF to preserve baseline benchmark comparability).
+- **Warehouse Cap & Receiving Peak:** $W_{\max}$ constrains ending on-hand inventory volume $\sum_i v_i I_{i,t}$ by default, while `Peak Mid-Week Receipt Volume` is tracked and can be constrained via `enforce_peak_receipt_cap`.
+- **KPI Valuation & SKU Disaggregation:** WOS and Inventory Turnover use **Fulfilled COGS** (`base_unit_cost` on fulfilled demand); Tab 4 SKU disaggregation separates `Median Retail Price` from `Est Unit Cost` (using CSV `unit_cost` when provided, or `Cluster Standard Cost` consistent with the MILP).
+- **Benchmark Data:** Default `supply_chain_dataset.json` and `retail_sku_history.csv` are synthetic benchmarks, while `online_retail_II_sku_weekly_train92.csv` is a **semi-synthetic retail benchmark** built on the top-60 continuous-demand SKUs of UCI Online Retail II (with engineered `category`, `is_promo`, and `is_holiday` flags and demand scaled to warehouse capacity).
+
+---
+
+## Benchmark Results: Optimal MILP vs. Heuristic Baseline
+
+Executed via `python -m src.run_comparison` (`mip_rel_gap = 1e-4`):
+
+| Metric | Order-up-to Safety Stock Baseline | Optimal MILP (HiGHS) | Impact |
+| :--- | :---: | :---: | :---: |
+| **Total Operating Cost** | `$125,951.08` | **`$96,422.19`** | **`-$29,528.89` (`-23.44%`)** |
+| **Total Orders Placed** | `62` (`59` SUP-1, `3` SUP-2) | **`13`** (`11` SUP-1, `2` SUP-2) | **`-49` orders (`-79.0%`)** |
+| **Demand Fill Rate** | `100.00%` | `99.80%` | `-0.20 pp` |
+| **Peak Warehouse Usage** | `410.3 m³` (`22.8%` of cap) | `1,419.2 m³` (`78.8%` of cap) | Uses `1,008.9 m³` buffer for batching |
+| **Avg. Working Capital Tied Up** | `$4,905.00` | `$15,089.67` | `+$10,184.67` (cycle-stock batching) |
+| **Avg. Weeks of Supply (WOS)** | `0.57 wks` | `1.76 wks` | `+1.19 wks` |
+| **Inventory Turnover (Annualized)** | `90.81x` | `29.49x` | `-61.32x` |
+| **Solve Time** | `0.016s` | `7.816s` | Exact global MILP within `0.01%` gap |
+
+*Supply Chain Trade-off Note:* Higher Inventory Turnover (`90.81x`) in the heuristic baseline is an artifact of frequent small orders (`62` POs) that inflate fixed setup spend (`$36,360.00`). MILP intentionally holds `1.76` weeks of supply (`$15,089.67` average working capital, well inside `78.8%` warehouse capacity) to slash total operating cost by `23.44%`.
+
+### Cost Breakdown (USD)
+
+| Cost Component | Baseline | Optimal MILP | Difference |
+| :--- | ---: | ---: | ---: |
+| Purchase Cost | `$88,143.68` | `$83,994.24` | `-$4,149.44` |
+| Fixed Order Cost | `$36,360.00` | `$7,240.00` | `-$29,120.00` |
+| Holding Cost | `$1,447.40` | `$4,433.30` | `+$2,985.90` |
+| Backorder Penalty | `$0.00` | `$120.00` | `+$120.00` |
+| Safety Stock Penalty | `$0.00` | `$634.65` | `+$634.65` |
+| **Total Cost** | **`$125,951.08`** | **`$96,422.19`** | **`-$29,528.89`** |
+
+---
+
+## Stress-Test & Sensitivity Insights
+
+Executed via `python -m src.stress_test` (`mip_rel_gap = 1e-3`):
+
+### 1. Disruption & Peak Demand Resilience
+
+| Stress Scenario | Baseline Cost | MILP Cost | Savings (`$`) | Savings (`%`) | MILP Fill Rate | MILP Orders |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Supply Disruption** (`-50%` `SUP-1` capacity, Weeks 5–7) | `$124,242.57` | `$97,186.38` | `$27,056.19` | **`21.78%`** | `98.57%` | `15` |
+| **Peak Demand Surge** (`+25%` demand, Weeks 9–12) | `$139,319.92` | `$108,238.25` | `$31,081.66` | **`22.31%`** | `98.42%` | `14` |
+
+### 2. Safety Stock vs. Total Cost Trade-Off Curve
+
+| Safety Stock Multiplier | Total Cost | Operating Cost (excl. SS Penalty) | Fill Rate | Peak Warehouse |
+| :---: | :---: | :---: | :---: | :---: |
+| `0.5x` | `$96,120.18` | `$95,768.35` | `98.39%` | `1,383.7 m³` |
+| `1.0x` | `$96,481.71` | `$95,826.21` | `98.32%` | `1,373.5 m³` |
+| `1.5x` | `$96,830.74` | `$95,907.34` | `99.80%` | `1,411.8 m³` |
+| `2.0x` | `$97,247.30` | `$95,895.20` | `99.63%` | `1,429.6 m³` |
+
+### 3. Fixed Ordering Cost Monotonicity
+
+- **`0.5x` Fixed Order Cost:** `15` orders placed, Total Cost `$92,530.26`
+- **`1.0x` Fixed Order Cost:** `13` orders placed, Total Cost `$96,481.71`
+- **`2.0x` Fixed Order Cost:** `11` orders placed, Total Cost `$102,618.24`
+
+*(Verified `monotone_ok=True`: higher setup costs drive non-increasing order counts and larger replenishment batches.)*
+
+---
+
+## Interactive Streamlit Dashboard (`app.py`)
+
+The Streamlit + Plotly application provides interactive decision support across four tabs, backed by a sidebar with custom JSON upload (dynamic `currency_unit` / `volume_unit`), scenario presets/sliders, `MIP Relative Gap`, and **`Operational Policy Controls (Optional)`** (Joint Replenishment, End-of-Horizon Safety Stock, Mid-Week Receipt Cap, Enforce Integer Order Quantities, Case-Pack Lot Multiple, Weekly & Total Spend Budget Caps — all OFF by default, propagated across Tabs 1–4):
+
+1. **MILP vs. Baseline:** Cost breakdown bar chart, supplier order allocation chart, side-by-side financial table, and Supply Chain & Cash Conversion KPIs (*Avg. Working Capital Tied Up*, *Avg. In-Transit Capital*, *Avg. WOS (Shipped COGS)*, *Annualized Inventory Turnover*, *Days Inventory Outstanding (DIO)*, *Days Payable Outstanding (DPO)*, *Cash Conversion Cycle Proxy (DIO - DPO)*, *Value-Weighted Fill Rate*).
+2. **Inventory, Orders & Warehouse:** Weekly warehouse utilization vs. `W_max` threshold line, mid-week receiving peak & end-of-horizon drawdown alerts, high-utilization alert table (`>= 75%` / `>= 90%`), SKU ending-inventory trajectories, **SKU-Level Service & Stockout Summary**, **Supplier Capacity Utilization & Payment-Terms Lagged Cash Outflow Schedule**, full ERP-ready procurement order schedule (`SKU Name`, `Lead Time`, `MOQ`, `Case-Pack`, `PO Status`, `PO Ref ID`, `Order Date`, `Expected Arrival Date`, `UoM`), CSV exports, and one-click **Export Procurement Plan (`.xlsx`)** (3 formula-driven sheets: *Executive KPIs*, *PO Schedule*, *Weekly Inventory & Capacity*).
+3. **Stress-Test & Trade-Off:** One-click execution of the full Phase 4 resilience & sensitivity suite (at `0.1%` MIP gap matching README benchmarks) with an interactive dual-axis *Service Level vs. Total Cost* curve.
+4. **Predict-then-Optimize (ML + MILP):** End-to-end 3-layer retail planning workflow (`60` SKUs $\times$ `104` weeks) supporting both **Backtest Evaluation (Holdout)** and **Live Future Forecast & Plan** modes, strict CSV schema validation (plus optional **Auto-clean dirty CSV** toggle for negative returns/missing prices), automatic **Data Quality Notice** warnings, **Strict Future Exog** enabled by default (masks future price look-ahead; Backtest assumes scheduled `is_promo`/`is_holiday` calendar flags are known), Rolling-Horizon subproblem bounds (`>= 1.5%` gap, `<= 4s/week`), Forecast vs. Actual chart, 4-way realized cost comparison, disaggregated **SKU-Level PO Schedule** with **MOQ / Pack Advisory** checks, CSV + **`.xlsx`** exports, and a collapsed **`Technical Details (Advanced)`** expander for model diagnostics.
+
+---
+
+## Predict-then-Optimize Extension (Demand-to-Procurement)
+
+Executed via `python -m src.predict_optimize` (`service_level = 0.95`, `strict_future_exog = True`) on `data/online_retail_II_sku_weekly_train92.csv` (`60` SKUs $\times$ `104` weeks, 12-week holdout):
+
+1. **SKU Grouping:** Consolidates 60 individual SKUs into 6 planning groups (`SKU-01..06`, `6`–`21` SKUs/group) based on historical revenue, demand level, and variability (`Weeks 1–92` only, zero holdout leakage).
+2. **Leak-Free Demand Forecasting & Safety Buffer:** Generates 12-week demand forecasts using strictly historical price/promo/calendar signals (`strict_future_exog = True`) and service-level safety stock buffers (`alpha = 0.95`).
+3. **Rolling-Horizon Re-Optimization & SKU Disaggregation:** Weekly re-optimization absorbs forecast errors to prevent warehouse overflow (`1,735.4 / 1,800 m³` vs. `2,354.1 m³` in Open-Loop), then disaggregates cluster orders back to individual SKUs using historical median SKU prices and the **Largest Remainder Method** (`sum(Allocated Qty) == Cluster Qty`).
+
+<details>
+<summary>Technical Forecasting & Segmentation Details (Expand)</summary>
+
+- **Segmentation:** `ABC-XYZ` (`CV < 0.20` X, `< 0.40` Y, `>= 0.40` Z, synchronized with SQL) + `PCA(2)` (`74.46%` variance explained) + `Balanced K-Means (min_cluster_size=6)`, all 6 clusters classified as Z-class (`CV 0.557–1.314`).
+- **Forecasting Model Pool & Leakage Guard:** Config E (19 candidates across `trend_fourier`, `log_trend_fourier` with `0.1` closure down-weighting, and `lag_fourier`, plus Winsorization, Huber-IRLS, exponential decay, and 95% Conformal bands) selected via 4-fold `TimeSeriesSplit`, achieving **Mean CV WAPE `28.77%`** and **Mean Test WAPE `28.23%`** (`Gap = -0.54%`), with `Bias = Forecast - Actual` (`Fc - Act`) and train-only `.bfill()` preventing holdout price leakage.
+
+</details>
+
+### Out-of-Sample Realized Financial Performance (Test Weeks 93–104)
+
+| Strategy (Evaluated on Realized Actual Demand) | Realized Total Cost | Orders | Fill Rate | Peak Warehouse | Feasible |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Order-up-to Baseline** (Forecast $\to$ Order-up-to $\to$ Actual) | `$146,407.23` | `66` | `100.00%` | `1,292.9 m³` | `Yes` |
+| **Open-Loop PTO** (ML $\to$ MILP $\to$ Actual) | `$115,459.97` | `17` | `99.80%` | `2,354.1 / 1,800 m³` | **`No`** |
+| **Rolling-Horizon Cost-Aware PTO** (Weekly Re-Opt) | **`$116,330.28`** (`-20.54%` vs. Baseline) | `22` | `97.73%` | **`1,735.4 / 1,800 m³`** | **`Yes`** |
+| **Perfect Foresight Oracle** (Actual $\to$ MILP) | `$100,358.17` | `16` | `100.00%` | `1,643.9 m³` | `Yes` |
+
+*(Rolling-Horizon Cost-Aware PTO resolves Open-Loop warehouse overflow while keeping RH VPI Regret at `+$15,972.11` / `+15.92%` vs. Oracle.)*
+
+---
+
+## Repository Structure
+
+```text
+supply-chain-milp-planner/
+├── app.py                                      # Interactive Streamlit + Plotly dashboard (4 tabs + .xlsx export)
+├── LICENSE                                     # MIT License
+├── requirements.txt                            # Runtime dependencies (Streamlit Cloud)
+├── requirements-dev.txt                        # Dev & testing dependencies (pytest, hypothesis, z3-solver)
+├── runtime.txt                                 # Python 3.12 runtime pin
+├── pyproject.toml                              # Package & pytest configuration
+├── docs/
+│   └── images/                                 # Dashboard screenshots & manual/ guide figures
+├── data/
+│   ├── supply_chain_dataset.json               # 12-week, 6-SKU, 3-supplier static dataset
+│   ├── retail_sku_history.csv                  # Synthetic 60 SKUs x 104 weeks history
+│   ├── online_retail_II_sku_weekly_train92.csv # Semi-synthetic UCI Online Retail II (60 x 104)
+│   └── precomputed_cache.json                  # SHA-256 verified dashboard cache
+│                                               # (plus generated warehouse_sop.db & powerbi_star_schema/ via src.star_schema)
+├── formal/
+│   ├── lean/SupplyChainInvariants.lean         # Lean 4 formal invariants
+│   └── tla/                                    # TLA+ state/horizon specs (CachePolicyState, RollingHorizonPTO)
+├── scripts/
+│   └── verify_runtime.py                       # End-to-end runtime & UI smoke verification CLI
+├── src/
+│   ├── __init__.py
+│   ├── model.py                                # MILP formulation (HiGHS), KPIs (WOS/DIO/DPO/CCC) & plan evaluator
+│   ├── baseline.py                             # Order-up-to safety stock heuristic baseline
+│   ├── reporting.py                            # CSV normalization, data quality audit & .xlsx export builders
+│   ├── star_schema.py                          # SQLite Star Schema (4 Dim, 4 Fact) & Power BI CSV exporter
+│   ├── run_comparison.py                       # CLI benchmark script
+│   ├── stress_test.py                          # Disruption, surge, trade-off & monotonicity suite
+│   └── predict_optimize.py                     # 3-layer Demand-to-Procurement & Rolling-Horizon pipeline
+├── sql/
+│   ├── 01_data_quality_audit.sql               # Missing category, zero-demand weeks, price outliers & cold-start SKUs
+│   ├── 02_abc_xyz_segmentation.sql             # SQL CTE & Window Function ABC-XYZ classification
+│   ├── 03_rolling_demand_and_seasonality.sql   # 4-week rolling average (LAG/AVG OVER) & Q4 seasonality ratio
+│   ├── 04_inventory_wos_and_turnover.sql       # Working capital, WOS, Turnover, DIO, DPO & CCC Proxy by scenario
+│   ├── 05_supplier_spend_and_leadtime.sql      # Supplier spend share (%), PO lines & fixed cost efficiency
+│   ├── 06_warehouse_bottleneck_weeks.sql       # Warehouse >=75% utilization & mid-week receipt peak alerts
+│   ├── 07_forecast_accuracy_wape_bias.sql      # Cluster-level WAPE (%) & Forecast Bias diagnostics
+│   └── 08_scenario_comparison_view.sql         # Power BI-ready vw_scenario_comparison summary view
+├── powerbi/
+│   ├── dax_measures.dax                        # Calculated dim_cluster table & S&OP DAX measures (WOS, DIO/DPO/CCC, WAPE)
+│   └── POWERBI_DASHBOARD_BLUEPRINT.md          # 3-page Power BI S&OP dashboard design & sanity check table
+└── tests/
+    ├── __init__.py
+    ├── conftest.py                             # Shared pytest fixtures
+    ├── test_phase3.py                          # MILP vs. Baseline & operational feasibility tests
+    ├── test_phase4.py                          # Stress-test, trade-off & monotonicity invariants
+    ├── test_phase6.py                          # Config E, anti-leakage & UCI rolling-horizon tests
+    ├── test_phase7_sop.py                      # Budget caps, initial backorder & RH failed-week tests
+    ├── test_properties.py                      # Hypothesis property-based MILP invariants
+    ├── test_property_invariants.py             # Hypothesis property-based invariants across solver, pipeline & UI
+    ├── test_formal_verification.py             # Z3 SMT solver formal proofs & boundary counterexamples
+    ├── test_tier1_tier2.py                     # Policy constraints, live mode & SKU disaggregation
+    ├── test_day1_3_fixes.py                    # Regression tests for FIFO fill rate, pack_size Big-M & UI fixes
+    ├── test_stage3_kpis_excel_disagg.py        # Regression tests for Supply Chain KPIs, .xlsx & Largest Remainder
+    ├── test_level1_fixes_and_sql.py            # Regression tests for Big-M, shipped COGS, DIO/DPO/CCC & SQL Star Schema
+    └── test_audit_improvements.py              # Regression tests for SKU service, lagged cash, ERP cols & clean CSV
+```
+
+---
+
+## Quickstart & Verification
+
+Run from inside `supply-chain-milp-planner/`:
+
+```powershell
+pip install -r requirements-dev.txt
+
+# 1. Run MILP vs. Heuristic Baseline benchmark
+python -m src.run_comparison
+
+# 2. Run Stress-Test & Trade-Off suite
+python -m src.stress_test
+
+# 3. Run 3-layer Predict-then-Optimize ML + MILP pipeline
+python -m src.predict_optimize
+
+# 4. Launch Interactive Streamlit Dashboard
+python -m streamlit run app.py
+
+# 5. Build SQLite Star Schema & Power BI CSVs (4 Dim, 4 Fact tables)
+python -m src.star_schema
+
+# 6. Run Automated Verification Suite (90 pytest cases incl. Z3 formal proofs)
+python -m pytest tests -v
+
+# 7. Run End-to-End Runtime & UI Smoke Check (RUNTIME_VERIFY_PASS=True)
+python scripts/verify_runtime.py
+```
+
+---
+
+## Data Attribution & License
+
+- **Code License:** This repository is released under the [MIT License](LICENSE).
+- **Semi-Synthetic Retail Benchmark (`data/online_retail_II_sku_weekly_train92.csv`):** Derived from the **Online Retail II** dataset by Daqing Chen (2015), UCI Machine Learning Repository (DOI: `10.24432/C5CG6D`), licensed under **CC BY 4.0**. Transformations applied for this planning benchmark: filtered to the top-60 continuous-demand SKUs over 104 weekly buckets, with engineered `category`, `is_promo`, and `is_holiday` indicators and cluster demand scaled to fit the `1,800 m³` warehouse capacity.
+- **Synthetic Network & History Datasets (`data/supply_chain_dataset.json`, `data/retail_sku_history.csv`):** Fully synthetic benchmark datasets created for reproducible optimization testing.
