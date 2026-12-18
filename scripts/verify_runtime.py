@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app import _build_procurement_excel_bytes, _build_schedule_rows
+from app import _build_procurement_excel_bytes, _build_schedule_rows, load_disk_cache
 from openpyxl import load_workbook
 from src.baseline import solve_heuristic_baseline
 from src.model import diagnose_infeasibility, load_sc_data, solve_milp, validate_sc_data
@@ -36,6 +36,11 @@ def verify_core() -> dict:
     )
     if not ok_hist:
         raise AssertionError(f"Retail history validation failed: {err_hist}")
+
+    disk_cache = load_disk_cache()
+    required_cache_keys = {"metadata", "pairs", "stress_suite", "stress_suites", "pto_default", "live_default"}
+    if not disk_cache or not required_cache_keys.issubset(disk_cache.keys()):
+        raise AssertionError("Precomputed disk cache is missing, stale (code/data hash mismatch), or incomplete.")
 
     base_w_max = float(base_data["warehouse_capacity"])
     sup1_id = base_data["suppliers"][0]["id"]
@@ -96,6 +101,7 @@ def verify_core() -> dict:
         raise AssertionError("Oracle cost exceeded PTO cost")
 
     return {
+        "disk_cache_keys": len(disk_cache),
         "scenarios": scenario_summary,
         "tradeoff_points": len(suite["tradeoff"]),
         "pto_cost": round(float(pto["pto_on_actual"]["total_cost"]), 2),
