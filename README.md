@@ -23,7 +23,7 @@ On a 12-week, 6-SKU, 3-supplier supply chain network (`W_max = 1,800 m³` wareho
 - **23.44% Total Cost Reduction (`$29,528.89` saved):** Total 12-week operating cost drops from **`$125,951.08`** (Baseline) to **`$96,422.19`** (Optimal MILP).
 - **79.0% Order Consolidation (`62 -> 13` orders):** Fixed ordering costs fall by **`$29,120.00`** (`$36,360.00 -> $7,240.00`), trading a controlled increase in cycle-stock working capital (`1.76 wks` WOS / `29.49x` annualized turnover, still within `78.8%` peak warehouse utilization) for massive setup-cost savings and **`$4,149.44`** lower purchase spend.
 - **Planner-Ready Outputs & Operational KPIs:** Tracks **Average Working Capital Tied Up**, **Average Weeks of Supply (WOS)**, and **Annualized Inventory Turnover** alongside one-click **Export Procurement Plan (`.xlsx`)** (3 formatted sheets: *Executive KPIs*, *PO Schedule*, *Weekly Inventory & Capacity*).
-- **Resilience Under Shock & Rolling-Horizon Demand Uncertainty:** Saves **`21.78%`** under a `-50%` primary supplier capacity disruption and **`22.31%`** under a `+25%` peak demand surge; in 12-week out-of-sample retail rolling-horizon planning, weekly re-optimization cuts realized cost by **`20.54%`** (`$30,076.95`) while keeping peak warehouse usage feasible (`1,735.4 / 1,800 m³`).
+- **Resilience Under Shock & Rolling-Horizon Demand Uncertainty:** Saves **`21.78%`** under a `-50%` primary supplier capacity disruption and **`22.31%`** under a `+25%` peak demand surge; in 12-week out-of-sample retail rolling-horizon planning, weekly re-optimization cuts realized cost by **`23.09%`** (`$33,806.41`) while keeping peak warehouse usage feasible (`1,721.3 / 1,800 m³`).
 
 ---
 
@@ -177,7 +177,7 @@ Executed via `python -m src.predict_optimize` (`service_level = 0.95`, `strict_f
 
 1. **SKU Grouping:** Consolidates 60 individual SKUs into 6 planning groups (`SKU-01..06`, `6`–`21` SKUs/group) based on historical revenue, demand level, and variability (`Weeks 1–92` only, zero holdout leakage).
 2. **Leak-Free Demand Forecasting & Safety Buffer:** Generates 12-week demand forecasts using strictly historical price/promo/calendar signals (`strict_future_exog = True`) and service-level safety stock buffers (`alpha = 0.95`).
-3. **Rolling-Horizon Re-Optimization & SKU Disaggregation:** Weekly re-optimization absorbs forecast errors to prevent warehouse overflow (`1,735.4 / 1,800 m³` vs. `2,354.1 m³` in Open-Loop), then disaggregates cluster orders back to individual SKUs using historical median SKU prices and the **Largest Remainder Method** (`sum(Allocated Qty) == Cluster Qty`).
+3. **Rolling-Horizon Re-Optimization & SKU Disaggregation:** Weekly re-optimization absorbs forecast errors to prevent warehouse overflow (`1,721.3 / 1,800 m³` vs. `2,354.1 m³` in Open-Loop), then disaggregates cluster orders back to individual SKUs using historical median SKU prices and the **Largest Remainder Method** (`sum(Allocated Qty) == Cluster Qty`).
 
 <details>
 <summary>Technical Forecasting & Segmentation Details (Expand)</summary>
@@ -193,10 +193,10 @@ Executed via `python -m src.predict_optimize` (`service_level = 0.95`, `strict_f
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Order-up-to Baseline** (Forecast $\to$ Order-up-to $\to$ Actual) | `$146,407.23` | `66` | `100.00%` | `1,292.9 m³` | `Yes` |
 | **Open-Loop PTO** (ML $\to$ MILP $\to$ Actual) | `$115,459.97` | `17` | `99.80%` | `2,354.1 / 1,800 m³` | **`No`** |
-| **Rolling-Horizon Cost-Aware PTO** (Weekly Re-Opt) | **`$116,330.28`** (`-20.54%` vs. Baseline) | `22` | `97.73%` | **`1,735.4 / 1,800 m³`** | **`Yes`** |
-| **Perfect Foresight Oracle** (Actual $\to$ MILP) | `$100,358.17` | `16` | `100.00%` | `1,643.9 m³` | `Yes` |
+| **Rolling-Horizon Cost-Aware PTO** (Weekly Re-Opt) | **`$112,600.83`** (`-23.09%` vs. Baseline) | `22` | `97.53%` | **`1,721.3 / 1,800 m³`** | **`Yes`** |
+| **Perfect Foresight Oracle** (Actual $\to$ MILP) | `$100,214.37` | `15` | `98.90%` | `1,570.1 m³` | `Yes` |
 
-*(Rolling-Horizon Cost-Aware PTO resolves Open-Loop warehouse overflow while keeping RH VPI Regret at `+$15,972.11` / `+15.92%` vs. Oracle.)*
+*(Rolling-Horizon Cost-Aware PTO resolves Open-Loop warehouse overflow while keeping RH VPI Regret at `+$12,386.46` / `+12.36%` vs. Oracle.)*
 
 ---
 
@@ -285,7 +285,7 @@ python -m streamlit run app.py
 # 5. Build SQLite Star Schema & Power BI CSVs (4 Dim, 4 Fact tables)
 python -m src.star_schema
 
-# 6. Run Automated Verification Suite (90 pytest cases incl. Z3 formal proofs)
+# 6. Run Automated Verification Suite (105 pytest cases incl. Hypothesis & Z3 formal proofs; plus Lean 4 & TLA+ specs in formal/)
 python -m pytest tests -v
 
 # 7. Run End-to-End Runtime & UI Smoke Check (RUNTIME_VERIFY_PASS=True)
