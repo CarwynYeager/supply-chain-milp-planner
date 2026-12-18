@@ -207,7 +207,7 @@ supply-chain-milp-planner/
 ├── app.py                                      # Interactive Streamlit + Plotly dashboard (4 tabs + .xlsx export)
 ├── LICENSE                                     # MIT License
 ├── requirements.txt                            # Runtime dependencies (Streamlit Cloud)
-├── requirements-dev.txt                        # Dev & testing dependencies (pytest, hypothesis, z3-solver)
+├── requirements-dev.txt                        # Dev & testing dependencies (pytest, hypothesis)
 ├── runtime.txt                                 # Python 3.12 runtime pin
 ├── pyproject.toml                              # Package & pytest configuration
 ├── docs/
@@ -218,9 +218,6 @@ supply-chain-milp-planner/
 │   ├── online_retail_II_sku_weekly_train92.csv # Semi-synthetic UCI Online Retail II (60 x 104)
 │   └── precomputed_cache.json                  # SHA-256 verified dashboard cache
 │                                               # (plus generated warehouse_sop.db & powerbi_star_schema/ via src.star_schema)
-├── formal/
-│   ├── lean/SupplyChainInvariants.lean         # Lean 4 formal invariants
-│   └── tla/                                    # TLA+ state/horizon specs (CachePolicyState, RollingHorizonPTO)
 ├── scripts/
 │   └── verify_runtime.py                       # End-to-end runtime & UI smoke verification CLI
 ├── src/
@@ -247,18 +244,12 @@ supply-chain-milp-planner/
 └── tests/
     ├── __init__.py
     ├── conftest.py                             # Shared pytest fixtures
-    ├── test_phase3.py                          # MILP vs. Baseline & operational feasibility tests
-    ├── test_phase4.py                          # Stress-test, trade-off & monotonicity invariants
-    ├── test_phase6.py                          # Config E, anti-leakage & UCI rolling-horizon tests
-    ├── test_phase7_sop.py                      # Budget caps, initial backorder & RH failed-week tests
+    ├── fixtures/                               # Static test datasets (retail_sku_history_test.csv, supply_chain_dataset_test.json)
+    ├── test_model.py                           # MILP solver, heuristic baseline, stress-test & policy constraint tests
+    ├── test_predict_optimize.py                # Config E forecasting, anti-leakage, rolling-horizon PTO & UCI tests
+    ├── test_sql_and_reporting.py               # Supply Chain KPIs, SQL Star Schema, Excel exports & Streamlit UI tests
     ├── test_properties.py                      # Hypothesis property-based MILP invariants
-    ├── test_property_invariants.py             # Hypothesis property-based invariants across solver, pipeline & UI
-    ├── test_formal_verification.py             # Z3 SMT solver formal proofs & boundary counterexamples
-    ├── test_tier1_tier2.py                     # Policy constraints, live mode & SKU disaggregation
-    ├── test_day1_3_fixes.py                    # Regression tests for FIFO fill rate, pack_size Big-M & UI fixes
-    ├── test_stage3_kpis_excel_disagg.py        # Regression tests for Supply Chain KPIs, .xlsx & Largest Remainder
-    ├── test_level1_fixes_and_sql.py            # Regression tests for Big-M, shipped COGS, DIO/DPO/CCC & SQL Star Schema
-    └── test_audit_improvements.py              # Regression tests for SKU service, lagged cash, ERP cols & clean CSV
+    └── test_property_invariants.py             # Hypothesis property-based invariants across solver, pipeline & UI
 ```
 
 ---
@@ -285,7 +276,7 @@ python -m streamlit run app.py
 # 5. Build SQLite Star Schema & Power BI CSVs (4 Dim, 4 Fact tables)
 python -m src.star_schema
 
-# 6. Run Automated Verification Suite (105 pytest cases incl. Hypothesis & Z3 formal proofs; plus Lean 4 & TLA+ specs in formal/)
+# 6. Run Automated Verification Suite (97 pytest cases incl. Hypothesis property-based invariants)
 python -m pytest tests -v
 
 # 7. Run End-to-End Runtime & UI Smoke Check (RUNTIME_VERIFY_PASS=True)
