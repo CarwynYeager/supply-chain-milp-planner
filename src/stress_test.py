@@ -108,7 +108,8 @@ def run_stress_suite(data: dict, mip_rel_gap: float = 1e-3, primary_supplier: st
 def main() -> None:
     s = run_stress_suite(load_sc_data())
     for lbl, r in [("Disruption", s["disruption"]), ("Surge", s["surge"])]:
-        print(f"{lbl}: Base=${r['baseline']['total_cost']:,.2f} MILP=${r['milp']['total_cost']:,.2f} ({r['savings_pct']:.2f}%)" if r["success"] else f"{lbl}: FAILED")
+        pct_str = f"{r['savings_pct']:.2f}%" if r["savings_pct"] is not None else "N/A"
+        print(f"{lbl}: Base=${r['baseline']['total_cost']:,.2f} MILP=${r['milp']['total_cost']:,.2f} ({pct_str})" if r["success"] else f"{lbl}: FAILED")
     for row in s["tradeoff"]:
         print(f"Safety x{row['safety_multiplier']:.1f}: Total=${row['total_cost']:,.2f} Op=${row['operating_cost']:,.2f} Fill={row['fill_rate']*100:.2f}%" if row["success"] else f"Safety x{row['safety_multiplier']:.1f}: FAILED")
     print(f"Monotonicity ok={s['monotonicity']['monotone_ok']}:", [(pt["scale"], pt["res"].get("total_orders")) for pt in s["monotonicity"]["points"]])

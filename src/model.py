@@ -23,7 +23,7 @@ def _is_num(v: object) -> bool:
 
 
 def _nonneg_list(seq: object, min_len: int = 0) -> bool:
-    return isinstance(seq, list) and len(seq) >= min_len and all(_is_num(v) and float(v) >= 0 for v in (seq[:min_len] if min_len else seq))
+    return isinstance(seq, list) and len(seq) >= min_len and all(_is_num(v) and float(v) >= 0 for v in seq)
 
 
 def _clone(res: dict) -> dict:
@@ -308,8 +308,8 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
     for s, lead in enumerate(a["leads"]):
         for i in range(N):
             uc, moq = a["base_costs"][i] * a["p_mults"][s], a["base_moqs"][i] * a["moq_mults"][s]
-            need = float(np.sum(a["demands"][i]) + a["safeties"][i] + a["init_bo"][i] - a["inits"][i] - np.sum(a["in_transit"][i]))
             ps = float(a["pack_sizes"][i])
+            cum_deficit = np.cumsum(a["demands"][i] - a["in_transit"][i]) + a["safeties"][i] + a["init_bo"][i] - a["inits"][i]
             for t in range(T):
                 iq, id_, arr = (s * N + i) * T + t, off_d + (s * N + i) * T + t, t + lead
                 c[iq], c[id_] = uc, a["line_costs"][s] if joint_rep else a["k_costs"][s]
@@ -321,9 +321,10 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
                 else:
                     cap_t = a["caps"][s, t]
                     ub[iq], ub[id_] = cap_t, 1.0
-                    raw_m = max(need, float(np.sum(a["demands"][i, arr:]) + a["safeties"][i] + a["init_bo"][i]), moq)
+                    net_req = max(0.0, float(np.max(cum_deficit[arr:])))
+                    raw_m = max(net_req, float(np.sum(a["demands"][i, arr:]) + a["safeties"][i] + a["init_bo"][i]), moq)
                     if ps > 0.0:
-                        raw_m = float(np.ceil((raw_m - 1e-9) / ps) * ps)
+                        raw_m = float(np.ceil(raw_m / ps - 1e-9) * ps) if raw_m > 0.0 else 0.0
                         max_cap = float(np.floor(cap_t / ps + 1e-9) * ps)
                         big_m = min(max_cap, raw_m)
                     else:
@@ -447,7 +448,7 @@ def diagnose_infeasibility(data: dict, mip_rel_gap: float = 1e-2, time_limit: fl
     r_wh["warehouse_capacity"] = max(float(data["warehouse_capacity"]) * 100.0, 1e9)
     checks.append(("warehouse", r_wh))
     r_sup = copy.deepcopy(data)
-    tot_req = sum(sum(float(d) for d in sku["demand"]) + float(sku["safety_stock"]) for sku in r_sup["skus"])
+    tot_req = sum(sum(float(d) for d in sku["demand"]) + float(sku["safety_stock"]) + float(sku.get("initial_backorder") or 0.0) for sku in r_sup["skus"])
     for sup in r_sup["suppliers"]:
         sup["weekly_capacity"] = [max(float(c), tot_req) * 10.0 for c in sup["weekly_capacity"]]
     checks.append(("supplier", r_sup))

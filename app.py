@@ -27,7 +27,7 @@ CACHE_PATH = Path(__file__).resolve().parent / "data" / "precomputed_cache.json"
 PRESETS = {"Base Case": (1.0, 1.0, 1800.0, 1.0, 1.0), "Supply Disruption (-50% SUP-1, Wk 5-7)": (0.5, 1.0, 1800.0, 1.0, 1.0), "Peak Demand Surge (+25%, Wk 9-12)": (1.0, 1.25, 1800.0, 1.0, 1.0)}
 
 
-def _solve_pair(base_data: dict, sup1_cap: float, peak_surge: float, w_max: float, safety_mult: float, fixed_mult: float, mip_gap: float, joint_rep: bool = False, end_safety: bool = False, pack_size: float | None = 0.0, weekly_budget: float = 0.0, peak_receipt_cap: bool = False, integer_orders: bool = False, total_budget: float = 0.0) -> dict:
+def _solve_pair(base_data: dict, sup1_cap: float, peak_surge: float, w_max: float, safety_mult: float, fixed_mult: float, mip_gap: float, joint_rep: bool = False, end_safety: bool = False, pack_size: float | None = 0.0, weekly_budget: float = 0.0, peak_receipt_cap: bool = False, integer_orders: bool = False, total_budget: float = 0.0, time_limit: float = 60.0) -> dict:
     ps_override = None if pack_size is None else (float(pack_size) if pack_size > 0 else 0.0)
     data = mutate_scenario(
         base_data,
@@ -45,7 +45,7 @@ def _solve_pair(base_data: dict, sup1_cap: float, peak_surge: float, w_max: floa
         enforce_peak_receipt_cap=bool(peak_receipt_cap),
         integer_orders=bool(integer_orders) if (integer_orders or "integer_orders" in base_data) else None,
     )
-    return {"data": data, "baseline": solve_heuristic_baseline(data), "milp": solve_milp(data, mip_rel_gap=mip_gap, time_limit=60.0)}
+    return {"data": data, "baseline": solve_heuristic_baseline(data), "milp": solve_milp(data, mip_rel_gap=mip_gap, time_limit=time_limit)}
 
 
 def _file_sha256(path: Path) -> str:
@@ -71,7 +71,7 @@ def build_precomputed_cache(path: Path = CACHE_PATH) -> dict:
     for n, p in PRESETS.items():
         for g in (0.0001, 0.001):
             k = f"{n}|{g}"
-            res = _solve_pair(base_data, *p, g)
+            res = _solve_pair(base_data, *p, g, time_limit=120.0)
             if not res["milp"].get("success") or not res["milp"].get("optimal", True):
                 raise RuntimeError(f"Precompute failed for {k}: {res['milp'].get('message')}")
             pairs[k] = res
@@ -141,6 +141,13 @@ def _is_default_w_max(w_max: float | None) -> bool:
     return w_max is None or abs(float(w_max) - float(_load_base_data_cached()["warehouse_capacity"])) <= 1e-9
 
 
+def _matches_preset(preset: str, sup1_cap: float, peak_surge: float, w_max: float, safety_mult: float, fixed_mult: float) -> bool:
+    if preset not in PRESETS:
+        return False
+    p = PRESETS[preset]
+    return all(abs(float(a) - float(b)) <= 1e-9 for a, b in zip((sup1_cap, peak_surge, w_max, safety_mult, fixed_mult), p))
+
+
 @st.cache_data(show_spinner=False, max_entries=16, ttl=1800)
 def _load_csv_bytes_df(csv_bytes: bytes) -> pd.DataFrame:
     return normalize_retail_history_df(pd.read_csv(io.BytesIO(csv_bytes)))
@@ -148,7 +155,7 @@ def _load_csv_bytes_df(csv_bytes: bytes) -> pd.DataFrame:
 
 @st.cache_data(show_spinner=False, max_entries=16, ttl=1800)
 def cached_solve_pair(preset: str, sup1_cap: float, peak_surge: float, w_max: float, safety_mult: float, fixed_mult: float, mip_gap: float, json_bytes: bytes = b"", joint_rep: bool = False, end_safety: bool = False, pack_size: float | None = 0.0, weekly_budget: float = 0.0, peak_receipt_cap: bool = False, integer_orders: bool = False, total_budget: float = 0.0) -> dict:
-    if not json_bytes and _no_policy(joint_rep, end_safety, pack_size, weekly_budget, peak_receipt_cap, integer_orders, total_budget) and preset in PRESETS and (key := f"{preset}|{mip_gap}") in (pairs := load_disk_cache().get("pairs", {})) and pairs[key]["milp"].get("success"):
+    if not json_bytes and _no_policy(joint_rep, end_safety, pack_size, weekly_budget, peak_receipt_cap, integer_orders, total_budget) and _matches_preset(preset, sup1_cap, peak_surge, w_max, safety_mult, fixed_mult) and (key := f"{preset}|{mip_gap}") in (pairs := load_disk_cache().get("pairs", {})) and pairs[key]["milp"].get("success"):
         return pairs[key]
     return _solve_pair(_base_from_bytes(json_bytes), sup1_cap, peak_surge, w_max, safety_mult, fixed_mult, mip_gap, joint_rep=joint_rep, end_safety=end_safety, pack_size=pack_size, weekly_budget=weekly_budget, peak_receipt_cap=peak_receipt_cap, integer_orders=integer_orders, total_budget=total_budget)
 
@@ -484,7 +491,7 @@ def main() -> None:
             dis, surge, t_df, mono = suite["disruption"], suite["surge"], pd.DataFrame(suite["tradeoff"]), suite["monotonicity"]
             st.subheader("1. Disruption & Demand Surge Resilience")
             sup0_id = active_base_data["suppliers"][0]["id"] if active_base_data.get("suppliers") else "SUP-1"
-            _df([{"Scenario": lbl, f"Baseline Cost ({curr})": round(r["baseline"]["total_cost"], 2), f"MILP Cost ({curr})": round(r["milp"]["total_cost"], 2), f"Savings ({curr})": round(r["savings"], 2), "Savings (%)": round(r["savings_pct"], 2), "MILP Fill Rate (%)": round(r["milp"]["fill_rate"] * 100.0, 2), "MILP Orders": r["milp"]["total_orders"], "Optimal": "Yes" if r["milp"].get("optimal", True) else "Suboptimal"} if r.get("success", r["milp"].get("success")) else {"Scenario": lbl, f"Baseline Cost ({curr})": None, f"MILP Cost ({curr})": None, f"Savings ({curr})": None, "Savings (%)": None, "MILP Fill Rate (%)": None, "MILP Orders": None, "Optimal": "Failed"} for lbl, r in [(f"Supply Disruption (-50% {sup0_id}, Wk 5-7)", dis), ("Peak Demand Surge (+25%, Wk 9-12)", surge)]])
+            _df([{"Scenario": lbl, f"Baseline Cost ({curr})": round(r["baseline"]["total_cost"], 2), f"MILP Cost ({curr})": round(r["milp"]["total_cost"], 2), f"Savings ({curr})": round(r["savings"], 2), "Savings (%)": round(r["savings_pct"], 2) if r["savings_pct"] is not None else None, "MILP Fill Rate (%)": round(r["milp"]["fill_rate"] * 100.0, 2), "MILP Orders": r["milp"]["total_orders"], "Optimal": "Yes" if r["milp"].get("optimal", True) else "Suboptimal"} if r.get("success", r["milp"].get("success")) else {"Scenario": lbl, f"Baseline Cost ({curr})": None, f"MILP Cost ({curr})": None, f"Savings ({curr})": None, "Savings (%)": None, "MILP Fill Rate (%)": None, "MILP Orders": None, "Optimal": "Failed"} for lbl, r in [(f"Supply Disruption (-50% {sup0_id}, Wk 5-7)", dis), ("Peak Demand Surge (+25%, Wk 9-12)", surge)]])
             st.subheader("2. Safety Stock vs. Total Cost & Fill Rate Trade-Off")
             t_ok = t_df[t_df["success"] == True] if "success" in t_df.columns else t_df
             fig_trade = make_subplots(specs=[[{"secondary_y": True}]])

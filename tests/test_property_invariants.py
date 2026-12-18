@@ -12,7 +12,7 @@ from openpyxl import load_workbook
 import pandas as pd
 import pytest
 
-from app import _no_policy, _parse_json_upload
+from app import PRESETS, _matches_preset, _no_policy, _parse_json_upload
 from src.baseline import solve_heuristic_baseline
 from src.model import (
     diagnose_infeasibility,
@@ -27,6 +27,7 @@ from src.predict_optimize import (
     clean_retail_history_df,
     disaggregate_cluster_orders,
     forecast_cluster_demands,
+    load_retail_history,
     normalize_retail_history_df,
     run_predict_then_optimize,
     validate_retail_history,
@@ -39,7 +40,7 @@ from src.reporting import (
     _to_json,
 )
 from src.star_schema import STAR_SCHEMA_TABLES, build_star_schema
-from src.stress_test import mutate_scenario
+from src.stress_test import _run_pair, mutate_scenario
 
 
 def _two_by_two_data(
@@ -693,3 +694,301 @@ def test_prop_app_parse_json_upload_and_no_policy(
         or int_orders
     )
     assert _no_policy(joint_rep, end_safety, pack_size, wb, peak_cap, int_orders, tb) is expected
+
+
+@settings(max_examples=25, deadline=None)
+@given(
+    field=st.sampled_from(["demand", "weekly_capacity"]),
+    extra_valid=st.integers(min_value=0, max_value=2),
+    bad_val=st.sampled_from([-1e-6, -5.0, float("nan"), float("inf"), float("-inf"), "bad", True, None]),
+)
+def test_prop_nonneg_list_rejects_trailing_invalid_elements(
+    field: str,
+    extra_valid: int,
+    bad_val: object,
+) -> None:
+    sc = _two_by_two_data(horizon=4)
+    if field == "demand":
+        sc["skus"][0]["demand"] = [10.0, 10.0, 10.0, 10.0] + [1.0] * extra_valid + [bad_val]
+    else:
+        sc["suppliers"][0]["weekly_capacity"] = [200.0, 200.0, 200.0, 200.0] + [1.0] * extra_valid + [bad_val]
+    ok, msg = validate_sc_data(sc)
+    assert ok is False and isinstance(msg, str) and len(msg) > 0
+
+
+@settings(max_examples=12, deadline=None)
+@given(
+    lead=st.integers(min_value=0, max_value=2),
+    d0=st.floats(min_value=10.0, max_value=60.0, allow_nan=False, allow_infinity=False),
+    d1=st.floats(min_value=10.0, max_value=60.0, allow_nan=False, allow_infinity=False),
+    d2=st.floats(min_value=10.0, max_value=60.0, allow_nan=False, allow_infinity=False),
+    late_it=st.floats(min_value=0.0, max_value=300.0, allow_nan=False, allow_infinity=False),
+    init_bo=st.floats(min_value=0.0, max_value=30.0, allow_nan=False, allow_infinity=False),
+    ps=st.sampled_from([None, 1e-10, 0.5, 1.5, 4.0]),
+)
+def test_prop_big_m_generalized_late_in_transit_and_pack_size_bounds(
+    lead: int,
+    d0: float,
+    d1: float,
+    d2: float,
+    late_it: float,
+    init_bo: float,
+    ps: float | None,
+) -> None:
+    demands = [round(d0, 2), round(d1, 2), round(d2, 2), 10.0]
+    bo_r = round(init_bo, 2)
+    sc = {
+        "horizon": 4,
+        "warehouse_capacity": 5000.0,
+        "suppliers": [
+            {
+                "id": "S1",
+                "name": "Sup1",
+                "lead_time": lead,
+                "price_multiplier": 1.0,
+                "fixed_order_cost": 1.0,
+                "moq_multiplier": 1.0,
+                "weekly_capacity": [600.0, 600.0, 600.0, 600.0],
+            }
+        ],
+        "skus": [
+            {
+                "id": "K1",
+                "name": "Item1",
+                "base_unit_cost": 1.0,
+                "holding_cost": 1.0,
+                "backorder_penalty": 100.0,
+                "volume": 1.0,
+                "safety_stock": 0.0,
+                "initial_inventory": 0.0,
+                "initial_backorder": bo_r,
+                "base_moq": 0.0,
+                "demand": demands,
+                "in_transit": [0.0, 0.0, 0.0, round(late_it, 2)],
+            }
+        ],
+    }
+    if ps is not None:
+        sc["skus"][0]["pack_size"] = ps
+    res = solve_milp(sc, mip_rel_gap=1e-4, use_cache=False)
+    assert res["success"] is True and res["optimal"] is True and is_plan_feasible(res) is True
+    if ps is None:
+        assert res["q"][0, 0, 0] >= sum(demands[: lead + 1]) + bo_r - 1e-4
+
+
+@settings(max_examples=8, deadline=None)
+@given(init_bo=st.floats(min_value=10.0, max_value=200.0, allow_nan=False, allow_infinity=False))
+def test_prop_diagnose_infeasibility_relaxes_supplier_with_init_bo_only(init_bo: float) -> None:
+    sc = {
+        "horizon": 4,
+        "warehouse_capacity": 5000.0,
+        "end_of_horizon_safety": True,
+        "suppliers": [
+            {
+                "id": "S1",
+                "name": "Sup1",
+                "lead_time": 0,
+                "price_multiplier": 1.0,
+                "fixed_order_cost": 10.0,
+                "moq_multiplier": 1.0,
+                "weekly_capacity": [0.0, 0.0, 0.0, 0.0],
+            }
+        ],
+        "skus": [
+            {
+                "id": "K1",
+                "name": "Item1",
+                "base_unit_cost": 2.0,
+                "holding_cost": 1.0,
+                "backorder_penalty": 10.0,
+                "volume": 1.0,
+                "safety_stock": 0.0,
+                "initial_inventory": 0.0,
+                "initial_backorder": round(init_bo, 2),
+                "base_moq": 0.0,
+                "demand": [0.0, 0.0, 0.0, 0.0],
+            }
+        ],
+    }
+    assert solve_milp(sc, use_cache=False)["success"] is False
+    bottlenecks = diagnose_infeasibility(sc)
+    assert any("supplier" in b.lower() for b in bottlenecks)
+
+
+@settings(max_examples=15, deadline=None)
+@given(
+    ps=st.sampled_from([0.25, 0.5, 1.5, 2.5, 3.0, 4.0]),
+    int_orders=st.booleans(),
+    safety=st.floats(min_value=5.0, max_value=40.0, allow_nan=False, allow_infinity=False),
+    dem=st.floats(min_value=5.0, max_value=30.0, allow_nan=False, allow_infinity=False),
+)
+def test_prop_baseline_pack_size_and_integer_orders_lcm_parity(
+    ps: float,
+    int_orders: bool,
+    safety: float,
+    dem: float,
+) -> None:
+    sc = _two_by_two_data(horizon=4, integer_orders=int_orders, pack_size=ps)
+    for sku in sc["skus"]:
+        sku["safety_stock"] = round(safety, 2)
+        sku["demand"] = [round(dem, 2)] * 4
+    base = solve_heuristic_baseline(sc)
+    assert base["success"] is True and is_plan_feasible(base) is True
+    nonzero = base["q"][base["q"] > 1e-6]
+    assert np.all(np.abs(nonzero / ps - np.round(nonzero / ps)) <= 1e-6)
+    if int_orders:
+        assert np.all(np.abs(nonzero - np.round(nonzero)) <= 1e-6)
+
+
+@settings(max_examples=15, deadline=None)
+@given(
+    bad_sl=st.sampled_from([-1.0, 0.0, 1.0, 1.5, float("nan"), float("inf"), float("-inf")]),
+    train_weeks=st.integers(min_value=14, max_value=22),
+    const_val=st.sampled_from([0.0, 10.0, 50.0]),
+    holdout_spike=st.floats(min_value=500.0, max_value=5000.0, allow_nan=False, allow_infinity=False),
+)
+def test_prop_forecast_service_level_guard_and_short_cv_stability(
+    bad_sl: float,
+    train_weeks: int,
+    const_val: float,
+    holdout_spike: float,
+) -> None:
+    with pytest.raises(ValueError):
+        forecast_cluster_demands({"SKU-1": [10.0] * 18}, train_weeks=14, horizon=4, service_level=bad_sl)
+    s_clean = [const_val] * train_weeks + [const_val] * 4
+    s_spike = [const_val] * train_weeks + [round(holdout_spike, 2)] * 4
+    fc_clean = forecast_cluster_demands({"SKU-1": s_clean}, train_weeks=train_weeks, horizon=4)
+    fc_spike = forecast_cluster_demands({"SKU-1": s_spike}, train_weeks=train_weeks, horizon=4)
+    m_clean = fc_clean["metrics_df"].iloc[0]
+    m_spike = fc_spike["metrics_df"].iloc[0]
+    assert m_clean["Selected Model"] == m_spike["Selected Model"]
+    assert m_clean["CV MAE"] == pytest.approx(m_spike["CV MAE"], abs=1e-9)
+    assert np.isfinite(m_clean["Residual Std"]) and m_clean["Residual Std"] >= 0.0
+    assert np.isfinite(m_clean["ML Safety Stock"]) and m_clean["ML Safety Stock"] >= 0.0
+
+
+@settings(max_examples=15, deadline=None)
+@given(
+    preset=st.sampled_from(list(PRESETS.keys()) + ["Custom What-If"]),
+    d_sup=st.sampled_from([0.0, 0.05, -0.1]),
+    d_surge=st.sampled_from([0.0, 0.05, -0.1]),
+    d_w=st.sampled_from([0.0, 50.0, -100.0]),
+    d_ss=st.sampled_from([0.0, 0.05, -0.1]),
+    d_fc=st.sampled_from([0.0, 0.05, -0.1]),
+    zero_costs=st.booleans(),
+)
+def test_prop_preset_cache_5param_completeness_and_zero_cost_pair_guard(
+    preset: str,
+    d_sup: float,
+    d_surge: float,
+    d_w: float,
+    d_ss: float,
+    d_fc: float,
+    zero_costs: bool,
+) -> None:
+    base_p = PRESETS.get(preset, (1.0, 1.0, 1800.0, 1.0, 1.0))
+    expected = preset in PRESETS and all(d == 0.0 for d in (d_sup, d_surge, d_w, d_ss, d_fc))
+    assert (
+        _matches_preset(
+            preset,
+            base_p[0] + d_sup,
+            base_p[1] + d_surge,
+            base_p[2] + d_w,
+            base_p[3] + d_ss,
+            base_p[4] + d_fc,
+        )
+        is expected
+    )
+    sc = {
+        "horizon": 4,
+        "warehouse_capacity": 1000.0,
+        "suppliers": [
+            {
+                "id": "S1",
+                "name": "Sup1",
+                "lead_time": 1,
+                "price_multiplier": 1.0,
+                "fixed_order_cost": 0.0 if zero_costs else 10.0,
+                "moq_multiplier": 1.0,
+                "weekly_capacity": [200.0, 200.0, 200.0, 200.0],
+            }
+        ],
+        "skus": [
+            {
+                "id": "K1",
+                "name": "Item1",
+                "base_unit_cost": 0.0 if zero_costs else 5.0,
+                "holding_cost": 0.0 if zero_costs else 1.0,
+                "backorder_penalty": 0.0 if zero_costs else 5.0,
+                "volume": 1.0,
+                "safety_stock": 0.0,
+                "initial_inventory": 0.0,
+                "base_moq": 0.0,
+                "demand": [0.0, 0.0, 0.0, 0.0] if zero_costs else [10.0, 10.0, 10.0, 10.0],
+            }
+        ],
+    }
+    res = _run_pair(sc, mip_rel_gap=1e-3)
+    assert res["success"] is True
+    if res["baseline"]["total_cost"] == 0.0:
+        assert res["savings_pct"] is None
+    else:
+        assert res["savings_pct"] is not None and np.isfinite(res["savings_pct"])
+
+
+@settings(max_examples=3, deadline=None)
+@given(offset=st.sampled_from([0, 10, 53]))
+def test_prop_star_schema_shifted_start_week_alignment(offset):
+    base = load_sc_data()
+    hist = load_retail_history().copy()
+    hist["week"] = hist["week"] + offset
+    pto_res = run_predict_then_optimize(service_level=0.95, mip_rel_gap=0.01, history_df=hist, base_data=base)
+    assert pto_res["success"]
+    train_weeks = int(pto_res["train_weeks"])
+    horizon = int(pto_res["horizon"])
+    holdout_weeks = sorted(int(w) for w in hist["week"].unique())[train_weeks : train_weeks + horizon]
+    with tempfile.TemporaryDirectory() as tmp:
+        build_star_schema(f"{tmp}/sc.sqlite", history_df=hist, base_data=base, pto_res=pto_res)
+        conn = sqlite3.connect(f"{tmp}/sc.sqlite")
+        try:
+            assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert conn.execute("SELECT MIN(week_id), MAX(week_id) FROM dim_calendar").fetchone() == (
+                int(hist["week"].min()),
+                int(hist["week"].max()),
+            )
+            assert set(row[0] for row in conn.execute("SELECT DISTINCT week_id FROM fact_forecast")) == set(holdout_weeks)
+            assert set(row[0] for row in conn.execute("SELECT DISTINCT week_id FROM fact_weekly_inventory")) == set(holdout_weeks)
+            assert all(row[0] in set(holdout_weeks) for row in conn.execute("SELECT order_week_id FROM fact_purchase_orders"))
+        finally:
+            conn.close()
+
+
+@settings(max_examples=20, deadline=None)
+@given(
+    min_skus=st.integers(min_value=2, max_value=4),
+    pad_left=st.integers(min_value=1, max_value=3),
+    pad_right=st.integers(min_value=0, max_value=3),
+    na_val=st.sampled_from([None, float("nan")]),
+)
+def test_prop_validate_retail_history_category_na_and_stripped_sku_count(min_skus, pad_left, pad_right, na_val):
+    df_na = pd.DataFrame({
+        "week": [1, 2],
+        "sku_id": ["SKU-0", "SKU-0"],
+        "category": ["CatA", "CatA"],
+        "unit_price": [10.0, 10.0],
+        "demand": [5.0, 5.0],
+    })
+    df_na.loc[0, "category"] = na_val
+    assert validate_retail_history(df_na, min_skus=1, min_weeks=1)[0] is False
+    df_pad = pd.DataFrame([
+        {"week": week, "sku_id": f"SKU-{i}", "category": "CatA", "unit_price": 10.0, "demand": 5.0}
+        for i in range(min_skus - 1)
+        for week in (1, 2)
+    ] + [{
+        "week": 3,
+        "sku_id": (" " * pad_left) + "SKU-0" + (" " * pad_right),
+        "category": "CatA",
+        "unit_price": 10.0,
+        "demand": 5.0,
+    }])
+    assert validate_retail_history(df_pad, min_skus=min_skus, min_weeks=2)[0] is False

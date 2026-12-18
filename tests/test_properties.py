@@ -7,7 +7,7 @@ from openpyxl import load_workbook
 import pandas as pd
 import pytest
 
-from app import _is_default_w_max
+from app import _is_default_w_max, _matches_preset
 from src.reporting import _apply_policy, _build_procurement_excel_bytes, _build_schedule_rows, _from_json, _parse_csv_upload, _to_json
 from src.baseline import solve_heuristic_baseline
 from src.model import evaluate_plan, is_plan_feasible, load_sc_data, solve_milp, validate_sc_data
@@ -395,3 +395,102 @@ def test_prop_excel_export_formulas_valid(qty: float) -> None:
     assert ws_po.cell(row=2, column=12).value == "=J2*K2"
     assert ws_po.cell(row=3, column=1).value == "TOTAL"
     assert ws_po.cell(row=3, column=10).value == "=SUM(J2:J2)"
+
+
+@settings(max_examples=10, deadline=None)
+@given(
+    d0=st.floats(min_value=20.0, max_value=80.0, allow_nan=False, allow_infinity=False),
+    d1=st.floats(min_value=20.0, max_value=80.0, allow_nan=False, allow_infinity=False),
+    late_it=st.floats(min_value=150.0, max_value=400.0, allow_nan=False, allow_infinity=False),
+)
+def test_prop_big_m_allows_clearing_pre_arrival_backorder_with_late_in_transit(
+    d0: float,
+    d1: float,
+    late_it: float,
+) -> None:
+    d0_r, d1_r, late_r = round(d0, 2), round(d1, 2), round(late_it, 2)
+    sc = {
+        "horizon": 4,
+        "warehouse_capacity": 5000.0,
+        "suppliers": [
+            {
+                "id": "S1",
+                "name": "Sup1",
+                "lead_time": 2,
+                "price_multiplier": 1.0,
+                "fixed_order_cost": 1.0,
+                "moq_multiplier": 1.0,
+                "weekly_capacity": [500.0, 500.0, 500.0, 500.0],
+            }
+        ],
+        "skus": [
+            {
+                "id": "K1",
+                "name": "Item1",
+                "base_unit_cost": 1.0,
+                "holding_cost": 1.0,
+                "backorder_penalty": 100.0,
+                "volume": 1.0,
+                "safety_stock": 0.0,
+                "initial_inventory": 0.0,
+                "initial_backorder": 0.0,
+                "base_moq": 0.0,
+                "demand": [d0_r, d1_r, 10.0, 10.0],
+                "in_transit": [0.0, 0.0, 0.0, late_r],
+            }
+        ],
+    }
+    res = solve_milp(sc, mip_rel_gap=1e-4, use_cache=False)
+    assert res["success"] is True and res["optimal"] is True
+    assert res["q"][0, 0, 0] >= d0_r + d1_r + 10.0 - 1e-4
+
+
+@settings(max_examples=10, deadline=None)
+@given(
+    safety=st.floats(min_value=5.0, max_value=40.0, allow_nan=False, allow_infinity=False),
+    demand_wk=st.floats(min_value=5.0, max_value=30.0, allow_nan=False, allow_infinity=False),
+)
+def test_prop_baseline_fractional_pack_size_with_integer_orders(
+    safety: float,
+    demand_wk: float,
+) -> None:
+    sc = copy.deepcopy(load_sc_data())
+    sc["integer_orders"] = True
+    sc["skus"] = [sc["skus"][0]]
+    sc["skus"][0]["pack_size"] = 1.5
+    sc["skus"][0]["safety_stock"] = round(safety, 2)
+    sc["skus"][0]["demand"] = [round(demand_wk, 2)] * int(sc["horizon"])
+    base = solve_heuristic_baseline(sc)
+    assert base["success"] is True
+    assert is_plan_feasible(base) is True
+    nonzero = base["q"][base["q"] > 1e-6]
+    assert np.all(np.abs(nonzero - np.round(nonzero)) <= 1e-6)
+    assert np.all(np.abs(nonzero / 1.5 - np.round(nonzero / 1.5)) <= 1e-6)
+
+
+@settings(max_examples=10, deadline=None)
+@given(
+    train_weeks=st.integers(min_value=14, max_value=22),
+    holdout_spike=st.floats(min_value=500.0, max_value=5000.0, allow_nan=False, allow_infinity=False),
+)
+def test_prop_forecast_cv_no_holdout_leakage_short_train(
+    train_weeks: int,
+    holdout_spike: float,
+) -> None:
+    base_series = [10.0 + float((t % 4) * 2) for t in range(train_weeks)]
+    s_clean = base_series + [12.0] * 4
+    s_spike = base_series + [round(holdout_spike, 2)] * 4
+    fc_clean = forecast_cluster_demands({"SKU-1": s_clean}, train_weeks=train_weeks, horizon=4)
+    fc_spike = forecast_cluster_demands({"SKU-1": s_spike}, train_weeks=train_weeks, horizon=4)
+    m_clean = fc_clean["metrics_df"].iloc[0]
+    m_spike = fc_spike["metrics_df"].iloc[0]
+    assert m_clean["Selected Model"] == m_spike["Selected Model"]
+    assert m_clean["CV MAE"] == pytest.approx(m_spike["CV MAE"], abs=1e-9)
+    assert np.isfinite(m_clean["Residual Std"]) and m_clean["Residual Std"] >= 0.0
+
+
+@settings(max_examples=12, deadline=None)
+@given(w_max=st.floats(min_value=500.0, max_value=3000.0, allow_nan=False, allow_infinity=False))
+def test_prop_cached_solve_pair_respects_custom_w_max(w_max: float) -> None:
+    expected = abs(float(w_max) - 1800.0) <= 1e-9
+    assert _matches_preset("Base Case", 1.0, 1.0, w_max, 1.0, 1.0) is expected

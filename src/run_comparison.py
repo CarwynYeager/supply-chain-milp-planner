@@ -11,7 +11,8 @@ def main() -> None:
     sav = base["total_cost"] - opt["total_cost"]
     for name, r in [("Heuristic Baseline", base), ("Optimal MILP      ", opt)]:
         print(f"{name} | Total Cost: ${r['total_cost']:,.2f} | Orders: {r['total_orders']} | Fill Rate: {r['fill_rate']*100:.2f}% | Peak WH: {r['peak_warehouse']:.1f} m3 | Time: {r['solve_time_sec']:.3f}s")
-    print(f"Savings: ${sav:,.2f} ({sav / base['total_cost'] * 100.0:.2f}%)")
+    sav_pct = f"{sav / base['total_cost'] * 100.0:.2f}%" if base["total_cost"] > 0 else "N/A"
+    print(f"Savings: ${sav:,.2f} ({sav_pct})")
     for lbl, k in [("Purchase", "purchase_cost"), ("Fixed Order", "fixed_order_cost"), ("Holding", "holding_cost"), ("Backorder", "backorder_cost"), ("SS Penalty", "safety_stock_penalty"), ("Total", "total_cost")]:
         print(f"{lbl:<12} | Base: ${base[k]:>10,.2f} | MILP: ${opt[k]:>10,.2f} | Diff: ${opt[k] - base[k]:>+10,.2f}")
 

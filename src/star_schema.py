@@ -139,15 +139,17 @@ def _supplier_tier(lead_time: int) -> str:
     return "Local Express"
 
 
-def _build_po_rows(scenario_id: str, plan: dict, act_data: dict, start_week: int) -> list[tuple]:
+def _build_po_rows(scenario_id: str, plan: dict, act_data: dict, start_week: int, week_ids: list[int] | None = None) -> list[tuple]:
     a = extract_arrays(act_data)
     S, N, T = a["S"], a["N"], a["T"]
     q, delta = plan["q"], plan["delta"]
     joint_rep = a["joint_replenishment"]
     rows: list[tuple] = []
     for t in range(T):
+        ord_wk = int(week_ids[t]) if week_ids is not None else start_week + t
         for s_idx, sup in enumerate(act_data["suppliers"]):
             lead = int(sup["lead_time"])
+            arr_wk = int(week_ids[t + lead]) if (week_ids is not None and t + lead < len(week_ids)) else ord_wk + lead
             sup_lines = int(np.sum(delta[s_idx, :, t] > 0.5))
             header_charged = False
             for i, sku in enumerate(act_data["skus"]):
@@ -165,8 +167,8 @@ def _build_po_rows(scenario_id: str, plan: dict, act_data: dict, start_week: int
                     fixed = float(sup["fixed_order_cost"])
                 rows.append((
                     scenario_id,
-                    start_week + t,
-                    start_week + t + lead,
+                    ord_wk,
+                    arr_wk,
                     str(sup["id"]),
                     str(sku["id"]),
                     round(qty, 4),
@@ -177,7 +179,7 @@ def _build_po_rows(scenario_id: str, plan: dict, act_data: dict, start_week: int
     return rows
 
 
-def _build_inventory_rows(scenario_id: str, plan: dict, act_data: dict, start_week: int) -> list[tuple]:
+def _build_inventory_rows(scenario_id: str, plan: dict, act_data: dict, start_week: int, week_ids: list[int] | None = None) -> list[tuple]:
     a = extract_arrays(act_data)
     N, T = a["N"], a["T"]
     inv, bo = plan["inventory"], plan["backorder"]
@@ -191,6 +193,7 @@ def _build_inventory_rows(scenario_id: str, plan: dict, act_data: dict, start_we
     shipped = np.maximum(a["demands"] + prev_bo_mat - bo, 0.0)
     rows: list[tuple] = []
     for t in range(T):
+        wk_id = int(week_ids[t]) if week_ids is not None else start_week + t
         prev_inv = np.maximum(a["inits"], 0.0) if t == 0 else inv[:, t - 1]
         wh_used = float(plan["warehouse_usage"][t])
         for i, sku in enumerate(act_data["skus"]):
@@ -203,7 +206,7 @@ def _build_inventory_rows(scenario_id: str, plan: dict, act_data: dict, start_we
             unmet_i = min(dem_i, bo_i)
             rows.append((
                 scenario_id,
-                start_week + t,
+                wk_id,
                 str(sku["id"]),
                 round(end_i, 4),
                 round(bo_i, 4),
@@ -247,8 +250,16 @@ def build_star_schema(
         sa["safety_stock"] = float(fc["safety_stocks"][cid])
     train_weeks = int(res["train_weeks"])
     horizon = int(res["horizon"])
-    start_week = train_weeks + 1
-    total_weeks = int(hist["week"].max())
+    all_weeks = sorted(int(w) for w in hist["week"].unique())
+    holdout_weeks = all_weeks[train_weeks : train_weeks + horizon]
+    if len(holdout_weeks) == horizon:
+        week_ids = holdout_weeks
+    else:
+        last_w = holdout_weeks[-1] if holdout_weeks else (all_weeks[-1] if all_weeks else train_weeks)
+        week_ids = list(holdout_weeks) + [last_w + 1 + k for k in range(horizon - len(holdout_weeks))]
+    start_week = week_ids[0] if week_ids else train_weeks + 1
+    min_week = min([all_weeks[0]] + week_ids) if all_weeks else min(week_ids, default=1)
+    max_week = max([all_weeks[-1]] + week_ids) if all_weeks else max(week_ids, default=start_week + horizon - 1)
 
     sku_feat = seg["sku_features_df"].set_index("sku_id")
     cluster_by_id = {s["id"]: s for s in act_data["skus"]}
@@ -295,7 +306,7 @@ def build_star_schema(
             for w, v in hist.groupby("week")["is_holiday"].max().items()
         }
     dim_calendar_rows: list[tuple] = []
-    for w in range(1, total_weeks + 1):
+    for w in range(min_week, max_week + 1):
         year_num = ((w - 1) // 52) + 1
         woy = ((w - 1) % 52) + 1
         is_q4 = 1 if woy >= 40 else 0
@@ -326,7 +337,7 @@ def build_star_schema(
             for k in range(horizon):
                 fact_forecast_rows.append((
                     scen_id,
-                    start_week + k,
+                    week_ids[k],
                     str(cid),
                     round(float(pt[k]), 4),
                     round(float(lo[k]), 4),
@@ -343,8 +354,8 @@ def build_star_schema(
     fact_po_rows: list[tuple] = []
     fact_inv_rows: list[tuple] = []
     for scen_id, plan in scen_plans:
-        fact_po_rows.extend(_build_po_rows(scen_id, plan, act_data, start_week))
-        fact_inv_rows.extend(_build_inventory_rows(scen_id, plan, act_data, start_week))
+        fact_po_rows.extend(_build_po_rows(scen_id, plan, act_data, start_week, week_ids=week_ids))
+        fact_inv_rows.extend(_build_inventory_rows(scen_id, plan, act_data, start_week, week_ids=week_ids))
 
     db_str = str(db_path)
     if db_str != ":memory:":

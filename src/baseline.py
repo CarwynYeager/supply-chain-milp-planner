@@ -1,4 +1,5 @@
 import time
+from fractions import Fraction
 
 import numpy as np
 
@@ -39,10 +40,16 @@ def solve_heuristic_baseline(data: dict) -> dict:
                     continue
                 desired = max(float(a["safeties"][i] - inv_proj[i, arr_t]), moq_val)
                 ps = float(a["pack_sizes"][i])
-                if ps > 0.0:
-                    desired = float(np.ceil(desired / ps - 1e-9) * ps)
+                if ps > 0.0 and a["integer_orders"]:
+                    eff_step = float(Fraction(str(ps)).limit_denominator(10000).numerator)
+                elif ps > 0.0:
+                    eff_step = ps
                 elif a["integer_orders"]:
-                    desired = float(np.ceil(desired - 1e-9))
+                    eff_step = 1.0
+                else:
+                    eff_step = 0.0
+                if eff_step > 0.0:
+                    desired = float(np.ceil(desired / eff_step - 1e-9) * eff_step)
                 if a["vols"][i] <= 1e-12:
                     wh_headroom = float("inf")
                 else:
@@ -72,10 +79,8 @@ def solve_heuristic_baseline(data: dict) -> dict:
                         budget_cap = min(budget_cap, max(0.0, rem_tb) / unit_price)
 
                 raw_qty = min(desired, sup_rem, wh_headroom, budget_cap)
-                if ps > 0.0:
-                    qty = float(np.floor(raw_qty / ps + 1e-9) * ps)
-                elif a["integer_orders"]:
-                    qty = float(np.floor(raw_qty + 1e-9))
+                if eff_step > 0.0:
+                    qty = float(np.floor(raw_qty / eff_step + 1e-9) * eff_step)
                 else:
                     qty = raw_qty
                 if qty >= moq_val - 1e-6 and qty > 1e-6:

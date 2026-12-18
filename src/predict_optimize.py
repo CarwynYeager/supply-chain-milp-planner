@@ -229,9 +229,10 @@ def validate_retail_history(df: pd.DataFrame, min_skus: int = 6, min_weeks: int 
     req = {"week", "sku_id", "category", "unit_price", "demand"}
     if not isinstance(df, pd.DataFrame) or not req.issubset(df.columns):
         return False, f"CSV must contain columns: {sorted(req)}."
-    if df[["week", "sku_id", "unit_price", "demand"]].isna().any().any():
+    if df[["week", "sku_id", "category", "unit_price", "demand"]].isna().any().any():
         return False, "CSV contains missing values in required columns."
-    if (df["sku_id"].astype(str).str.strip() == "").any():
+    sku_norm = df["sku_id"].astype(str).str.strip()
+    if (sku_norm == "").any():
         return False, "CSV contains empty sku_id values."
     wk_num = pd.to_numeric(df["week"], errors="coerce")
     dem_num = pd.to_numeric(df["demand"], errors="coerce")
@@ -246,14 +247,14 @@ def validate_retail_history(df: pd.DataFrame, min_skus: int = 6, min_weeks: int 
         cst_num = pd.to_numeric(df["unit_cost"], errors="coerce")
         if cst_num.isna().any() or not np.isfinite(cst_num.to_numpy(dtype=float)).all() or (cst_num <= 0).any():
             return False, "CSV optional column 'unit_cost' must contain finite positive numbers."
-    if df.assign(_wk=wk_num.astype(int), _sku=df["sku_id"].astype(str).str.strip()).duplicated(subset=["_sku", "_wk"]).any():
+    if df.assign(_wk=wk_num.astype(int), _sku=sku_norm).duplicated(subset=["_sku", "_wk"]).any():
         return False, "CSV contains duplicate (sku_id, week) rows."
     present_exog = [c for c in EXOG_COLS if c in df.columns]
     if present_exog:
         exog_vals = df[present_exog].apply(pd.to_numeric, errors="coerce")
         if exog_vals.isna().any().any() or not np.isfinite(exog_vals.to_numpy(dtype=float)).all():
             return False, f"CSV contains missing or non-finite values in exogenous columns: {present_exog}."
-    if df["sku_id"].nunique() < min_skus or wk_num.astype(int).nunique() < min_weeks:
+    if sku_norm.nunique() < min_skus or wk_num.astype(int).nunique() < min_weeks:
         return False, f"CSV must contain at least {min_skus} distinct sku_id values and {min_weeks} distinct weeks."
     return True, ""
 
@@ -405,12 +406,16 @@ def _fit_forecast_candidate(s: np.ndarray, train_end: int, step_h: int, spec: di
 def forecast_cluster_demands(cluster_series: dict, train_weeks: int = 92, horizon: int = 12, service_level: float = 0.95, lead_times: dict[str, float] | None = None, cluster_exog: dict[str, np.ndarray] | None = None, cost_ratios: dict[str, float] | None = None, live_mode: bool = False) -> dict:
     forecasts, actuals, lower_bounds, upper_bounds, safety_stocks, selected_models, rows = {}, {}, {}, {}, {}, {}, []
     model_specs, cost_aware_shifts, cost_aware_forecasts = {}, {}, {}
+    if not (0.0 < float(service_level) < 1.0):
+        raise ValueError("service_level must be strictly between 0 and 1.")
     z_val = float(NormalDist().inv_cdf(service_level))
-    val_h = min(horizon, max(4, (train_weeks - 16) // 3))
-    min_train = max(18, train_weeks - 4 * val_h)
+    val_h = min(horizon, max(4, (train_weeks - 16) // 3)) if train_weeks >= 20 else min(horizon, max(1, train_weeks - 13))
+    min_train = max(18, train_weeks - 4 * val_h) if train_weeks >= 20 else max(13, train_weeks - val_h)
     origins = list(range(min_train, train_weeks - val_h + 1, val_h))
     if not origins:
-        origins = [max(16, train_weeks - val_h)]
+        origins = [max(13, train_weeks - val_h)]
+    if origins[0] + val_h > train_weeks:
+        val_h = max(1, train_weeks - origins[0])
     candidates = _build_robust_candidates()
     for c_id in sorted(cluster_series):
         s = np.asarray(cluster_series[c_id], dtype=float)
@@ -423,7 +428,8 @@ def forecast_cluster_demands(cluster_series: dict, train_weeks: int = 92, horizo
             if mae < best_mae:
                 best_mae, best_spec, best_oof_p = mae, spec, oof_p
         res = oof_t - best_oof_p
-        sigma_hat = max(float(np.std(res, ddof=1)), 1e-3)
+        raw_std = float(np.std(res, ddof=1)) if len(res) > 1 else 0.0
+        sigma_hat = max(raw_std if np.isfinite(raw_std) else 0.0, 1e-3)
         mad_r = float(np.median(np.abs(res - np.median(res))))
         sigma_rob = max(min(sigma_hat, 1.4826 * mad_r) if mad_r > 1e-9 else sigma_hat, 1e-3)
         fc_arr = np.round(_fit_forecast_candidate(s, train_weeks, horizon, best_spec, exog=exog), 2)

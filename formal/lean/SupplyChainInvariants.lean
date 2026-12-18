@@ -30,3 +30,20 @@ theorem fifo_fill_rate_bounds
     (hbo_le : ending_bo <= total_dem) :
     0 <= total_dem - ending_bo /\ total_dem - ending_bo <= total_dem := by
   omega
+
+theorem big_m_covers_prefix_backorder
+    (prefix_dem suffix_dem init_inv init_bo prefix_it safety : Int)
+    (_hsuf : 0 <= suffix_dem)
+    (_hsaf : 0 <= safety) :
+    (prefix_dem + suffix_dem) + safety + init_bo - (init_inv + prefix_it)
+      = (prefix_dem + init_bo - init_inv - prefix_it) + suffix_dem + safety := by
+  omega
+
+theorem cv_window_no_leakage
+    (train_weeks val_h orig : Int)
+    (_htw : 14 <= train_weeks)
+    (_hvh_pos : 1 <= val_h)
+    (hvh_ub : val_h <= train_weeks - 13)
+    (horig : orig = train_weeks - val_h) :
+    13 <= orig /\ orig + val_h <= train_weeks := by
+  omega
