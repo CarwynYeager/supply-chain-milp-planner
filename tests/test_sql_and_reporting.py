@@ -363,3 +363,31 @@ def test_app_has_total_budget_control_and_sql_view_has_fill_rate() -> None:
     assert len(at.exception) == 0
     cb_labels = [cb.label for cb in at.checkbox]
     assert "Enforce Total Horizon Spend Budget Cap" in cb_labels
+
+
+def test_sql_07_wape_and_bias_match_scaled_forecast_metrics(tmp_path: Path) -> None:
+    from src.predict_optimize import run_predict_then_optimize
+
+    pto_res = run_predict_then_optimize(service_level=0.95, mip_rel_gap=0.005)
+    db_file = tmp_path / "sop_wape_test.db"
+    build_star_schema(db_file, pto_res=pto_res)
+    sql_path = Path(__file__).resolve().parent.parent / "sql" / "07_forecast_accuracy_wape_bias.sql"
+    conn = sqlite3.connect(db_file)
+    try:
+        cols, rows = run_sql_file(conn, sql_path)
+    finally:
+        conn.close()
+    assert "wape_pct" in cols
+    assert "forecast_bias_pct" in cols
+    wape_idx = cols.index("wape_pct")
+    bias_idx = cols.index("forecast_bias_pct")
+    cid_idx = cols.index("cluster_id")
+    metrics_map = pto_res["forecasting"]["metrics_df"].set_index("Cluster Group")["Test WAPE (%)"].to_dict()
+    assert len(rows) == len(metrics_map)
+    for r in rows:
+        cid = r[cid_idx]
+        wape_sql = float(r[wape_idx])
+        bias_sql = float(r[bias_idx])
+        assert 0.0 <= wape_sql < 50.0
+        assert abs(bias_sql) < 50.0
+        assert abs(wape_sql - float(metrics_map[cid])) <= 0.15

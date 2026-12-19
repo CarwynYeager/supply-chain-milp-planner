@@ -45,6 +45,11 @@ flowchart LR
 
 ## Business Problem & Dataset Structure
 
+### Target Enterprise Profile & Operating Envelope
+- **Target Profile:** Mid-sized omnichannel distributor / wholesaler aggregating **50–500 granular SKUs** into **6–15 strategic SKU clusters** on a weekly **12-week S&OP** replenishment cadence.
+- **Solver Operating Envelope:** Direct MILP optimization solves up to ~15–20 strategic clusters × 12 weeks within seconds and reports `achieved_gap` alongside `optimal` / time-limit status; larger granular catalogs should use the Tab 4 PCA/K-Means clustering and Largest-Remainder SKU disaggregation pipeline.
+- **Scale Alignment:** When `scale_to_base=False` is used on unscaled retail CSVs without a matching enterprise network JSON, the pipeline emits an automatic `scale_warnings` alert comparing unscaled weekly demand against supplier and warehouse capacities.
+
 The planner coordinates replenishment over a **$T = 12$-week** horizon for **$N = 6$ SKUs** sourced from **$S = 3$ suppliers** with distinct cost, lead-time, and MOQ profiles, subject to a shared warehouse volume limit **$W_{\max} = 1,800\text{ m}^3$**.
 
 ### Supplier Profiles (`data/supply_chain_dataset.json`)

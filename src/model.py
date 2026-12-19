@@ -31,7 +31,7 @@ def _clone(res: dict) -> dict:
 
 
 def _fail(status: int, message: str, dt: float) -> dict:
-    return {"success": False, "optimal": False, "status": status, "message": message, "solve_time_sec": float(dt), **{k: None for k in ("total_cost", "fill_rate", "total_orders", "peak_warehouse", "holding_cost", "safety_stock_penalty", "avg_working_capital", "avg_wos", "inventory_turnover", "sku_fill_rates", "sku_stockout_weeks", "supplier_capacity_util", "supplier_weekly_util", "weekly_cash_outflow", "post_horizon_payables")}}
+    return {"success": False, "optimal": False, "status": status, "message": message, "solve_time_sec": float(dt), **{k: None for k in ("total_cost", "fill_rate", "total_orders", "peak_warehouse", "holding_cost", "safety_stock_penalty", "avg_working_capital", "avg_wos", "inventory_turnover", "sku_fill_rates", "sku_stockout_weeks", "supplier_capacity_util", "supplier_weekly_util", "weekly_cash_outflow", "post_horizon_payables", "achieved_gap")}}
 
 
 def load_sc_data(path: Path = DATA_PATH) -> dict:
@@ -39,11 +39,11 @@ def load_sc_data(path: Path = DATA_PATH) -> dict:
         return json.load(f)
 
 
-def validate_sc_data(data: dict) -> tuple[bool, str]:
+def validate_sc_data(data: dict, min_horizon: int = 2) -> tuple[bool, str]:
     if not isinstance(data, dict) or any(k not in data for k in ("horizon", "warehouse_capacity", "suppliers", "skus")):
         return False, "JSON must be an object with horizon, warehouse_capacity, suppliers, and skus."
-    if not _is_int(data["horizon"]) or not _is_num(data["warehouse_capacity"]) or int(data["horizon"]) < 2 or float(data["warehouse_capacity"]) <= 0:
-        return False, "'horizon' must be integer >= 2 and 'warehouse_capacity' must be > 0."
+    if not _is_int(data["horizon"]) or not _is_num(data["warehouse_capacity"]) or int(data["horizon"]) < min_horizon or float(data["warehouse_capacity"]) <= 0:
+        return False, f"'horizon' must be integer >= {min_horizon} and 'warehouse_capacity' must be > 0."
     for opt_b in ("joint_replenishment", "end_of_horizon_safety", "enforce_peak_receipt_cap", "integer_orders"):
         if opt_b in data and data[opt_b] is not None and not isinstance(data[opt_b], bool):
             return False, f"'{opt_b}' must be a boolean."
@@ -258,6 +258,9 @@ def evaluate_plan(data: dict, q: np.ndarray, arrays: dict | None = None) -> dict
 
 
 def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, use_cache: bool = True) -> dict:
+    ok, err = validate_sc_data(data, min_horizon=1)
+    if not ok:
+        return _fail(-1, f"Invalid input data: {err}", 0.0)
     key = (json.dumps(data, sort_keys=True, separators=(",", ":")), float(mip_rel_gap)) if use_cache else None
     if key is not None:
         with _CACHE_LOCK:
@@ -412,7 +415,12 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
     m = evaluate_plan(data, np.where((d_raw > 0.5) & (q_raw > 1e-6), q_raw, 0.0), arrays=a)
     if not is_plan_feasible(m):
         return _fail(int(res.status), f"Solution violated operational constraints: {res.message}", dt)
-    out = {"success": True, "optimal": bool(res.success), "status": int(res.status), "message": str(res.message), "objective": float(res.fun), "solve_time_sec": float(dt), **m}
+    dual_bound = getattr(res, "mip_dual_bound", None)
+    if dual_bound is not None and np.isfinite(float(dual_bound)) and np.isfinite(float(res.fun)):
+        achieved_gap = float(abs(float(res.fun) - float(dual_bound)) / max(1.0, abs(float(res.fun))))
+    else:
+        achieved_gap = None
+    out = {"success": True, "optimal": bool(res.success), "status": int(res.status), "message": str(res.message), "objective": float(res.fun), "achieved_gap": achieved_gap, "solve_time_sec": float(dt), **m}
     if key is not None and out["optimal"]:
         with _CACHE_LOCK:
             if len(_SOLVE_CACHE) >= 256:

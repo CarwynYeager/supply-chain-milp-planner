@@ -11,10 +11,12 @@ cluster_eval AS (
     SELECT
         f.cluster_id,
         f.week_id,
+        f.scale_factor,
         f.point_forecast,
+        f.actual_demand_scaled,
         ca.raw_cluster_demand,
-        ABS(f.point_forecast - ca.raw_cluster_demand) AS abs_err,
-        (f.point_forecast - ca.raw_cluster_demand) AS signed_err
+        ABS(f.point_forecast - f.actual_demand_scaled) AS abs_err,
+        (f.point_forecast - f.actual_demand_scaled) AS signed_err
     FROM fact_forecast f
     JOIN cluster_actuals ca
       ON f.week_id = ca.week_id
@@ -24,10 +26,12 @@ cluster_eval AS (
 SELECT
     cluster_id,
     COUNT(*) AS forecast_weeks,
+    ROUND(AVG(scale_factor), 6) AS scale_factor,
     ROUND(SUM(raw_cluster_demand), 1) AS total_raw_actual_demand,
+    ROUND(SUM(actual_demand_scaled), 1) AS total_scaled_actual_demand,
     ROUND(SUM(point_forecast), 1) AS total_point_forecast,
-    ROUND(SUM(abs_err) / NULLIF(SUM(raw_cluster_demand), 0) * 100.0, 2) AS raw_wape_pct,
-    ROUND(SUM(signed_err) / NULLIF(SUM(raw_cluster_demand), 0) * 100.0, 2) AS forecast_bias_pct
+    ROUND(SUM(abs_err) / NULLIF(SUM(actual_demand_scaled), 0) * 100.0, 2) AS wape_pct,
+    ROUND(SUM(signed_err) / NULLIF(SUM(actual_demand_scaled), 0) * 100.0, 2) AS forecast_bias_pct
 FROM cluster_eval
 GROUP BY cluster_id
-ORDER BY raw_wape_pct DESC;
+ORDER BY wape_pct DESC;

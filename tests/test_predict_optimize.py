@@ -347,3 +347,16 @@ def test_live_plan_mode_default_and_uci(live_default) -> None:
     assert res_uci["forecast_start_week"] == 105
     assert res_uci["live_plan"]["warehouse_ok"]
     assert not res_uci["disaggregated_orders_df"].empty
+
+
+def test_scale_mismatch_warning_on_unscaled_uci() -> None:
+    from src.predict_optimize import detect_scale_mismatch, normalize_retail_history_df
+
+    sc = load_sc_data()
+    uci_df = normalize_retail_history_df(pd.read_csv(DATA_DIR / "online_retail_II_sku_weekly_train92.csv"))
+    seg_scaled = segment_skus(uci_df, train_weeks=92, base_data=sc, scale_to_base=True)
+    assert detect_scale_mismatch(seg_scaled["cluster_series"], sc, train_weeks=92, scale_to_base=True) == []
+    seg_raw = segment_skus(uci_df, train_weeks=92, base_data=sc, scale_to_base=False)
+    warns = detect_scale_mismatch(seg_raw["cluster_series"], sc, train_weeks=92, scale_to_base=False)
+    assert len(warns) >= 1
+    assert any("Scale mismatch" in w for w in warns)

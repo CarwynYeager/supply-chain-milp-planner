@@ -449,3 +449,20 @@ def test_w_max_propagates_to_tab3_and_tab4_while_preserving_default_cache() -> N
     pto_custom = cached_pto_pipeline(service_level=0.95, mip_rel_gap=0.005, w_max=1200.0)
     assert pto_custom is not disk["pto_default"]
     assert pto_custom["oracle_on_actual"]["peak_warehouse"] <= 1200.0 + 1e-6
+
+
+def test_solve_milp_rejects_low_backorder_penalty_directly() -> None:
+    sc = load_sc_data()
+    sc["skus"][0]["backorder_penalty"] = 0.5 * float(sc["skus"][0]["holding_cost"])
+    res = solve_milp(sc, mip_rel_gap=1e-4, use_cache=False)
+    assert res["success"] is False
+    assert "backorder_penalty" in res["message"]
+
+
+def test_solve_milp_reports_achieved_gap() -> None:
+    sc = load_sc_data()
+    res = solve_milp(sc, mip_rel_gap=1e-4, time_limit=30.0, use_cache=False)
+    assert res["success"] is True
+    assert res["optimal"] is True
+    assert res["achieved_gap"] is not None
+    assert res["achieved_gap"] <= 1e-4 + 1e-6

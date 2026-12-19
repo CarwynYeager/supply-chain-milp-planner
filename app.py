@@ -323,7 +323,8 @@ def main() -> None:
         st.warning("Likely binding bottleneck(s): " + "; ".join(bottlenecks))
     else:
         if not opt.get("optimal", True):
-            st.info(f"Showing best feasible MILP solution found within time limit ({opt.get('message', '')}).")
+            gap_str = f" (achieved gap: {opt['achieved_gap'] * 100:.2f}%)" if opt.get("achieved_gap") is not None else ""
+            st.info(f"Showing best feasible MILP solution found within time limit{gap_str} ({opt.get('message', '')}).")
 
         savings = base["total_cost"] - opt["total_cost"]
         savings_pct = (savings / base["total_cost"]) * 100.0 if base["total_cost"] > 0 else 0.0
@@ -515,6 +516,7 @@ def main() -> None:
             st.download_button("Download Sample CSV", data=HISTORY_PATH.read_bytes(), file_name=HISTORY_PATH.name, mime="text/csv")
             st.download_button("Download CSV Template", data="sku_id,category,week_start_date,demand,unit_price,is_promo,is_holiday\nSKU-A,Electronics,2024-01-01,120,25.50,0,0\nSKU-A,Electronics,2024-01-08,135,25.50,1,0\n", file_name="retail_history_template.csv", mime="text/csv")
             scale_to_base = st.checkbox("Scale cluster demand to warehouse capacity", value=True)
+            st.caption("Target enterprise profile: mid-sized omnichannel distributor aggregating 50-500 granular SKUs into 6-15 strategic clusters on a weekly 12-week S&OP cycle. Keep enabled for the UCI benchmark unless uploading a matching enterprise network JSON.")
             strict_future_exog = st.checkbox("Strict Future Exog (No Future Price Look-Ahead)", value=True)
             auto_clean_csv = st.checkbox("Auto-clean dirty CSV (clamp negative returns to 0 & impute missing values)", value=False)
         planning_mode = st.radio("Planning Mode", options=["Backtest Evaluation (Holdout)", "Live Future Forecast & Plan"], horizontal=True, index=0)
@@ -564,6 +566,8 @@ def main() -> None:
                     if pto_res.get("failed_data") is not None:
                         st.warning("Likely binding bottleneck(s): " + "; ".join(diagnose_infeasibility(pto_res["failed_data"])))
                 else:
+                    for sw in pto_res.get("scale_warnings", []):
+                        st.warning(sw)
                     seg, fc, pto_base, pto_opt, pto_oracle = pto_res["segmentation"], pto_res["forecasting"], pto_res["baseline_on_actual"], pto_res["pto_on_actual"], pto_res["oracle_on_actual"]
                     st.subheader("Demand Forecast vs. Actual")
                     start_wk = int(pto_res.get("train_weeks", 92)) + 1

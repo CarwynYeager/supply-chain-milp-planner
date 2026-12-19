@@ -89,6 +89,8 @@ DDL_STATEMENTS = [
         lower_bound REAL NOT NULL,
         upper_bound REAL NOT NULL,
         cost_aware_demand REAL NOT NULL,
+        actual_demand_scaled REAL NOT NULL,
+        scale_factor REAL NOT NULL,
         PRIMARY KEY (scenario_id, week_id, cluster_id),
         FOREIGN KEY (scenario_id) REFERENCES dim_scenario(scenario_id),
         FOREIGN KEY (week_id) REFERENCES dim_calendar(week_id)
@@ -329,11 +331,14 @@ def build_star_schema(
     ]
 
     fact_forecast_rows: list[tuple] = []
+    scale_factors = seg.get("cluster_scale_factors", {})
     for scen_id in ("SCEN_OL", "SCEN_RH"):
         for cid, pt in fc["forecasts"].items():
             lo = fc.get("lower_bounds", {}).get(cid, pt)
             hi = fc.get("upper_bounds", {}).get(cid, pt)
             ca = fc.get("cost_aware_forecasts", {}).get(cid, pt)
+            act_sc = fc.get("actuals", {}).get(cid, pt)
+            sf = float(scale_factors.get(cid, 1.0))
             for k in range(horizon):
                 fact_forecast_rows.append((
                     scen_id,
@@ -343,6 +348,8 @@ def build_star_schema(
                     round(float(lo[k]), 4),
                     round(float(hi[k]), 4),
                     round(float(ca[k]), 4),
+                    round(float(act_sc[k]), 4),
+                    round(sf, 6),
                 ))
 
     scen_plans = [
@@ -373,7 +380,7 @@ def build_star_schema(
         conn.executemany("INSERT INTO dim_calendar VALUES (?, ?, ?, ?, ?, ?)", dim_calendar_rows)
         conn.executemany("INSERT INTO dim_scenario VALUES (?, ?, ?, ?, ?)", dim_scenario_rows)
         conn.executemany("INSERT INTO fact_demand_history VALUES (?, ?, ?, ?, ?)", fact_demand_rows)
-        conn.executemany("INSERT INTO fact_forecast VALUES (?, ?, ?, ?, ?, ?, ?)", fact_forecast_rows)
+        conn.executemany("INSERT INTO fact_forecast VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", fact_forecast_rows)
         conn.executemany("INSERT INTO fact_purchase_orders VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", fact_po_rows)
         conn.executemany("INSERT INTO fact_weekly_inventory VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", fact_inv_rows)
         conn.commit()

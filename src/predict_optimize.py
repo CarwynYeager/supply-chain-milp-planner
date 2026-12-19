@@ -318,10 +318,12 @@ def segment_skus(history_df: pd.DataFrame, train_weeks: int = 92, base_data: dic
     exog_cols = [c for c in EXOG_COLS if c in history_df.columns]
     exog_frames = {col: merged_hist.groupby(["cluster_sku", "week"])[col].mean().unstack(fill_value=0.0) for col in exog_cols}
     wp = merged_hist.groupby(["cluster_sku", "week"])["unit_price"].mean().unstack()
-    c_series, cluster_exog, rows = {}, {}, []
+    c_series, cluster_exog, rows, scale_factors = {}, {}, [], {}
     for c_id in sku_ids:
         raw_s = wc.loc[c_id].reindex(all_weeks, fill_value=0.0).to_numpy(dtype=float)
-        c_series[c_id] = np.round(raw_s * (base_means[c_id] / max(float(np.mean(raw_s[:train_weeks])), 1e-6)) if scale_to_base else raw_s, 2)
+        sf = (base_means[c_id] / max(float(np.mean(raw_s[:train_weeks])), 1e-6)) if scale_to_base else 1.0
+        scale_factors[c_id] = float(sf)
+        c_series[c_id] = np.round(raw_s * sf, 2)
         if exog_cols:
             ex_arr = np.column_stack([exog_frames[col].loc[c_id].reindex(all_weeks, fill_value=0.0).to_numpy(dtype=float) for col in exog_cols])
         else:
@@ -339,7 +341,34 @@ def segment_skus(history_df: pd.DataFrame, train_weeks: int = 92, base_data: dic
         cluster_exog[c_id] = ex_arr
         sub = feat[feat["cluster_sku"] == c_id]
         rows.append({"Cluster Group": c_id, "SKU Count": int(len(sub)), "Dominant ABC-XYZ": str(sub["abc_xyz"].mode().iloc[0]), f"Mean Revenue ({curr})": round(float(sub["total_revenue"].mean()), 2), "Mean CV": round(float(sub["cv"].mean()), 3), "Mean Order Freq": round(float(sub["order_frequency"].mean()), 3)})
-    return {"sku_features_df": feat, "cluster_summary_df": pd.DataFrame(rows), "pca_explained_variance": pca_var, "cluster_series": c_series, "cluster_exog": cluster_exog}
+    return {"sku_features_df": feat, "cluster_summary_df": pd.DataFrame(rows), "pca_explained_variance": pca_var, "cluster_series": c_series, "cluster_exog": cluster_exog, "cluster_scale_factors": scale_factors}
+
+
+def detect_scale_mismatch(cluster_series: dict, base_data: dict, train_weeks: int, scale_to_base: bool) -> list[str]:
+    if scale_to_base:
+        return []
+    raw_wk_units = sum(
+        float(np.mean(np.asarray(cluster_series[s["id"]], dtype=float)[:train_weeks]))
+        for s in base_data["skus"]
+        if s["id"] in cluster_series
+    )
+    raw_wk_vol = sum(
+        float(np.mean(np.asarray(cluster_series[s["id"]], dtype=float)[:train_weeks])) * float(s["volume"])
+        for s in base_data["skus"]
+        if s["id"] in cluster_series
+    )
+    tot_sup_wk_cap = sum(float(np.mean(sup["weekly_capacity"])) for sup in base_data["suppliers"])
+    w_max = float(base_data["warehouse_capacity"])
+    warnings: list[str] = []
+    if tot_sup_wk_cap > 0.0 and raw_wk_units > 1.5 * tot_sup_wk_cap:
+        warnings.append(
+            f"Scale mismatch: unscaled weekly cluster demand ({raw_wk_units:,.1f} units/wk) is {raw_wk_units / tot_sup_wk_cap:.1f}x total supplier weekly capacity ({tot_sup_wk_cap:,.1f} units/wk). Enable 'Scale cluster demand to warehouse capacity' or upload a network JSON matching your enterprise scale."
+        )
+    if w_max > 0.0 and raw_wk_vol > w_max:
+        warnings.append(
+            f"Scale mismatch: unscaled weekly demand volume ({raw_wk_vol:,.1f} m3/wk) exceeds warehouse capacity ({w_max:,.1f} m3). Enable 'Scale cluster demand to warehouse capacity' or upload a matching network JSON."
+        )
+    return warnings
 
 
 def _det_mat(t: np.ndarray, exog: np.ndarray | None = None) -> np.ndarray:
@@ -648,6 +677,7 @@ def run_predict_then_optimize(service_level: float = 0.95, mip_rel_gap: float = 
     if train_weeks < 24:
         return {"success": False, "message": f"History needs at least {horizon + 24} weeks (got {total_weeks})."}
     seg = segment_skus(history_df, train_weeks=train_weeks, base_data=base_data, scale_to_base=scale_to_base, strict_future_exog=strict_future_exog)
+    scale_warnings = detect_scale_mismatch(seg["cluster_series"], base_data, train_weeks=train_weeks, scale_to_base=scale_to_base)
     fc = forecast_cluster_demands(seg["cluster_series"], train_weeks=train_weeks, horizon=horizon, service_level=service_level, lead_times={s["id"]: p_lead for s in base_data["skus"]}, cluster_exog=seg.get("cluster_exog"), cost_ratios=cost_ratios)
     fc_data, act_data = copy.deepcopy(base_data), copy.deepcopy(base_data)
     for sf, sa in zip(fc_data["skus"], act_data["skus"]):
@@ -680,6 +710,7 @@ def run_predict_then_optimize(service_level: float = 0.95, mip_rel_gap: float = 
         "sku_breakdown_df": sku_breakdown_df,
         "disaggregated_orders_df": disaggregated_orders_df,
         "data_warnings": audit_retail_history(history_df, train_weeks=train_weeks),
+        "scale_warnings": scale_warnings,
     }
 
 
@@ -688,6 +719,7 @@ def run_live_plan(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_l
     if total_weeks < 24:
         return {"success": False, "message": f"History needs at least 24 weeks for live planning (got {total_weeks})."}
     seg = segment_skus(history_df, train_weeks=total_weeks, base_data=base_data, scale_to_base=scale_to_base, strict_future_exog=strict_future_exog)
+    scale_warnings = detect_scale_mismatch(seg["cluster_series"], base_data, train_weeks=total_weeks, scale_to_base=scale_to_base)
     exog_cols = [c for c in EXOG_COLS if c in history_df.columns]
     hol_idx = exog_cols.index("is_holiday") if "is_holiday" in exog_cols else -1
     ext_series, ext_exog = {}, {}
@@ -717,7 +749,7 @@ def run_live_plan(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_l
     return {
         "success": True, "train_weeks": total_weeks, "horizon": horizon, "forecast_start_week": total_weeks + 1,
         "segmentation": seg, "forecasting": fc, "live_data": live_data, "live_plan": live_plan,
-        "disaggregated_orders_df": disaggregated_orders_df, "data_warnings": audit_retail_history(history_df), "warnings": warnings,
+        "disaggregated_orders_df": disaggregated_orders_df, "data_warnings": audit_retail_history(history_df), "warnings": warnings + scale_warnings, "scale_warnings": scale_warnings,
     }
 
 
