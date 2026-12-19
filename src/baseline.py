@@ -6,7 +6,7 @@ import numpy as np
 from src.model import evaluate_plan, extract_arrays, is_plan_feasible
 
 
-def solve_heuristic_baseline(data: dict) -> dict:
+def _run_greedy_baseline(data: dict, use_silver_meal: bool = False) -> dict:
     t_start = time.perf_counter()
     a = extract_arrays(data)
     S, N, T, w_max = a["S"], a["N"], a["T"], a["w_max"]
@@ -38,7 +38,28 @@ def solve_heuristic_baseline(data: dict) -> dict:
                 moq_val = float(a["base_moqs"][i]) * moq_mult
                 if sup_rem < moq_val - 1e-6 or inv_proj[i, arr_t] >= a["safeties"][i] - 1e-6:
                     continue
-                desired = max(float(a["safeties"][i] - inv_proj[i, arr_t]), moq_val)
+                if joint_rep:
+                    fc_inc = float(a["line_costs"][s_idx]) + (0.0 if sup_ordered_week[s_idx, t] else float(a["k_costs"][s_idx]))
+                else:
+                    fc_inc = float(a["k_costs"][s_idx])
+
+                lot_qty = float(a["safeties"][i] - inv_proj[i, arr_t])
+                if use_silver_meal:
+                    h_i = float(a["h_costs"][i])
+                    hold_acc = 0.0
+                    best_avg = fc_inc
+                    for m in range(1, T - arr_t):
+                        d_m = float(a["demands"][i, arr_t + m])
+                        cand_hold = hold_acc + m * h_i * d_m
+                        cand_avg = (fc_inc + cand_hold) / (m + 1)
+                        if cand_avg <= best_avg + 1e-9:
+                            lot_qty += d_m
+                            hold_acc = cand_hold
+                            best_avg = cand_avg
+                        else:
+                            break
+
+                desired = max(lot_qty, moq_val)
                 ps = float(a["pack_sizes"][i])
                 if ps > 0.0 and a["integer_orders"]:
                     eff_step = float(Fraction(str(ps)).limit_denominator(10000).numerator)
@@ -59,11 +80,6 @@ def solve_heuristic_baseline(data: dict) -> dict:
                         wh_headroom = min(wh_headroom, peak_headroom)
 
                 unit_price = float(a["base_costs"][i] * a["p_mults"][s_idx])
-                if joint_rep:
-                    fc_inc = float(a["line_costs"][s_idx]) + (0.0 if sup_ordered_week[s_idx, t] else float(a["k_costs"][s_idx]))
-                else:
-                    fc_inc = float(a["k_costs"][s_idx])
-
                 budget_cap = float("inf")
                 if weekly_budget is not None:
                     rem_wb = weekly_budget - weekly_spend[t] - fc_inc
@@ -103,3 +119,11 @@ def solve_heuristic_baseline(data: dict) -> dict:
     solve_time = time.perf_counter() - t_start
     metrics = evaluate_plan(data, q, arrays=a)
     return {"success": is_plan_feasible(metrics), "solve_time_sec": float(solve_time), **metrics}
+
+
+def solve_heuristic_baseline(data: dict) -> dict:
+    return _run_greedy_baseline(data, use_silver_meal=False)
+
+
+def solve_silver_meal_baseline(data: dict) -> dict:
+    return _run_greedy_baseline(data, use_silver_meal=True)

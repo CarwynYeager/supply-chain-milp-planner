@@ -9,7 +9,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
-from src.baseline import solve_heuristic_baseline
+from src.baseline import solve_heuristic_baseline, solve_silver_meal_baseline
 from src.model import DATA_PATH, diagnose_infeasibility, is_plan_feasible, load_sc_data, solve_milp, validate_sc_data
 from src.predict_optimize import HISTORY_PATH, audit_retail_history, clean_retail_history_df, normalize_retail_history_df, run_live_plan, run_predict_then_optimize, validate_retail_history
 from src.reporting import (
@@ -45,7 +45,7 @@ def _solve_pair(base_data: dict, sup1_cap: float, peak_surge: float, w_max: floa
         enforce_peak_receipt_cap=bool(peak_receipt_cap),
         integer_orders=bool(integer_orders) if (integer_orders or "integer_orders" in base_data) else None,
     )
-    return {"data": data, "baseline": solve_heuristic_baseline(data), "milp": solve_milp(data, mip_rel_gap=mip_gap, time_limit=time_limit)}
+    return {"data": data, "baseline": solve_heuristic_baseline(data), "silver_meal": solve_silver_meal_baseline(data), "milp": solve_milp(data, mip_rel_gap=mip_gap, time_limit=time_limit)}
 
 
 def _file_sha256(path: Path) -> str:
@@ -181,12 +181,12 @@ def cached_pto_pipeline(service_level: float, mip_rel_gap: float, scale_to_base:
 
 
 @st.cache_data(show_spinner=False, max_entries=16, ttl=1800)
-def cached_live_plan(service_level: float, mip_rel_gap: float, scale_to_base: bool = True, strict_future_exog: bool = True, csv_bytes: bytes = b"", json_bytes: bytes = b"", joint_rep: bool = False, end_safety: bool = False, pack_size: float | None = 0.0, weekly_budget: float = 0.0, peak_receipt_cap: bool = False, integer_orders: bool = False, w_max: float | None = None, total_budget: float = 0.0, auto_clean_csv: bool = False) -> dict:
-    if not csv_bytes and not json_bytes and _is_default_w_max(w_max) and _no_policy(joint_rep, end_safety, pack_size, weekly_budget, peak_receipt_cap, integer_orders, total_budget) and scale_to_base and strict_future_exog and abs(service_level - 0.95) < 1e-9 and abs(mip_rel_gap - 0.005) < 1e-9 and (live := load_disk_cache().get("live_default")) is not None:
+def cached_live_plan(service_level: float, mip_rel_gap: float, scale_to_base: bool = True, strict_future_exog: bool = True, csv_bytes: bytes = b"", json_bytes: bytes = b"", joint_rep: bool = False, end_safety: bool = False, pack_size: float | None = 0.0, weekly_budget: float = 0.0, peak_receipt_cap: bool = False, integer_orders: bool = False, w_max: float | None = None, total_budget: float = 0.0, auto_clean_csv: bool = False, warehouse_buffer_pct: float = 0.0) -> dict:
+    if not csv_bytes and not json_bytes and _is_default_w_max(w_max) and _no_policy(joint_rep, end_safety, pack_size, weekly_budget, peak_receipt_cap, integer_orders, total_budget) and scale_to_base and strict_future_exog and abs(service_level - 0.95) < 1e-9 and abs(mip_rel_gap - 0.005) < 1e-9 and abs(warehouse_buffer_pct) < 1e-9 and (live := load_disk_cache().get("live_default")) is not None:
         return live
     base_d = _apply_policy(_base_from_bytes(json_bytes), joint_rep, end_safety, pack_size, weekly_budget, peak_receipt_cap, integer_orders=integer_orders, w_max=w_max, total_budget=total_budget)
     hist_df = (clean_retail_history_df(_load_csv_bytes_df(csv_bytes))[0] if auto_clean_csv else _load_csv_bytes_df(csv_bytes)) if csv_bytes else None
-    return run_live_plan(service_level=service_level, mip_rel_gap=mip_rel_gap, history_df=hist_df, base_data=base_d, scale_to_base=scale_to_base, strict_future_exog=strict_future_exog)
+    return run_live_plan(service_level=service_level, mip_rel_gap=mip_rel_gap, history_df=hist_df, base_data=base_d, scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, warehouse_buffer_pct=warehouse_buffer_pct)
 
 
 def _chart(fig: go.Figure, title: str, y_title: str, x_title: str | None = None, r_margin: int = 20, y_tozero: bool = False) -> None:
@@ -337,7 +337,7 @@ def main() -> None:
             k2.metric("Total Orders (Lines / POs)", f"{opt['total_orders']} / {opt_pos}", delta=f"{opt_pos - base_pos} POs vs. Baseline ({base['total_orders']} / {base_pos})", delta_color="inverse")
         else:
             k2.metric("Total Orders Placed", f"{opt['total_orders']}", delta=f"{opt['total_orders'] - base['total_orders']} vs. Baseline ({base['total_orders']})", delta_color="inverse")
-        k3.metric("Demand Fill Rate (MILP)", f"{opt['fill_rate'] * 100:.2f}%", delta=f"{(opt['fill_rate'] - base['fill_rate']) * 100:+.2f} pp vs. Baseline")
+        k3.metric("On-Time Fill Rate (FIFO, MILP)", f"{opt['fill_rate'] * 100:.2f}%", delta=f"{(opt['fill_rate'] - base['fill_rate']) * 100:+.2f} pp vs. Baseline")
         k4.metric("Peak Warehouse Usage", f"{opt['peak_warehouse']:,.1f} {vol_u}", delta=f"{wh_pct:.1f}% of {w_max:,.0f} {vol_u} cap (Base: {base_wh_pct:.1f}%)", delta_color="off")
         (st.warning if wh_pct >= 95.0 else st.success)(f"Warehouse capacity {'alert' if wh_pct >= 95.0 else 'healthy'}: Peak MILP utilization is {wh_pct:.1f}% ({opt['peak_warehouse']:,.1f} / {w_max:,.0f} {vol_u}){'.' if wh_pct >= 95.0 else f', leaving {w_max - opt['peak_warehouse']:,.1f} {vol_u} headroom.'}")
         if not base.get("success", True):
@@ -357,7 +357,26 @@ def main() -> None:
             with c2:
                 sup_ids = [s["id"] for s in data["suppliers"]]
                 _grouped_bar("Order Count by Supplier", "Number of Orders", sup_ids, [base["orders_per_supplier"][s] for s in sup_ids], [opt["orders_per_supplier"][s] for s in sup_ids])
-            _df([{"Cost Component": lbl, f"Heuristic Baseline ({curr})": round(base[k], 2), f"Optimal MILP ({curr})": round(opt[k], 2), f"Difference ({curr})": round(opt[k] - base[k], 2)} for lbl, k in cost_labels + [("Total Cost", "total_cost")]])
+            sm = result.get("silver_meal") or solve_silver_meal_baseline(data)
+            _df([
+                {
+                    "Cost Component": lbl,
+                    f"Heuristic Baseline ({curr})": round(base[k], 2),
+                    f"Silver-Meal Baseline ({curr})": round(sm[k], 2),
+                    f"Optimal MILP ({curr})": round(opt[k], 2),
+                    f"Diff vs. Heuristic ({curr})": round(opt[k] - base[k], 2),
+                    f"Diff vs. Silver-Meal ({curr})": round(opt[k] - sm[k], 2),
+                }
+                for lbl, k in cost_labels + [("Total Cost", "total_cost")]
+            ])
+            sm_sav = sm["total_cost"] - opt["total_cost"]
+            sm_sav_pct = (sm_sav / sm["total_cost"] * 100.0) if sm["total_cost"] > 0 else 0.0
+            sm_status = "feasible" if sm.get("success", True) else "infeasible (policy violation)"
+            st.caption(
+                f"Dynamic Lot-Sizing Benchmark (Silver-Meal): Total Cost {c_sym}{sm['total_cost']:,.2f}, "
+                f"{sm['total_orders']} orders ({sm_status}). Optimal MILP saves {c_sym}{sm_sav:,.2f} "
+                f"({sm_sav_pct:.2f}%) vs. Silver-Meal."
+            )
             st.subheader("Supply Chain Operational KPIs")
             wc_diff = opt["avg_working_capital"] - base["avg_working_capital"]
             it_diff = opt.get("avg_in_transit_capital", 0.0) - base.get("avg_in_transit_capital", 0.0)
@@ -368,6 +387,9 @@ def main() -> None:
             ccc_val, base_ccc = float(opt.get("ccc_proxy_days", dio_val - dpo_val)), float(base.get("ccc_proxy_days", base_dio - base_dpo))
             dio_diff, dpo_diff, ccc_diff = dio_val - base_dio, dpo_val - base_dpo, ccc_val - base_ccc
             vfill_diff = (opt.get("value_fill_rate", opt["fill_rate"]) - base.get("value_fill_rate", base["fill_rate"])) * 100.0
+            cfill_opt = opt.get("cumulative_fill_rate", opt["fill_rate"]) * 100.0
+            cfill_base = base.get("cumulative_fill_rate", base["fill_rate"]) * 100.0
+            cfill_diff = cfill_opt - cfill_base
             fixed_cut = base["fixed_order_cost"] - opt["fixed_order_cost"]
             st.caption(
                 f"Trade-off color guide: Working Capital, WOS, Turnover, and DIO deltas are shown in neutral gray because MILP intentionally carries cycle stock "
@@ -389,8 +411,10 @@ def main() -> None:
                 {"Operational KPI": "Days Inventory Outstanding (DIO, days)", "Heuristic Baseline": round(base_dio, 2), "Optimal MILP": round(dio_val, 2), "Difference": round(dio_diff, 2)},
                 {"Operational KPI": "Days Payable Outstanding (DPO, days)", "Heuristic Baseline": round(base_dpo, 2), "Optimal MILP": round(dpo_val, 2), "Difference": round(dpo_diff, 2)},
                 {"Operational KPI": "Cash Conversion Cycle Proxy (DIO - DPO, days)", "Heuristic Baseline": round(base_ccc, 2), "Optimal MILP": round(ccc_val, 2), "Difference": round(ccc_diff, 2)},
-                {"Operational KPI": "Value-Weighted Fill Rate (%)", "Heuristic Baseline": round(base.get("value_fill_rate", base["fill_rate"]) * 100.0, 2), "Optimal MILP": round(opt.get("value_fill_rate", opt["fill_rate"]) * 100.0, 2), "Difference": round(vfill_diff, 2)},
+                {"Operational KPI": "Value-Weighted On-Time Fill Rate (FIFO, %)", "Heuristic Baseline": round(base.get("value_fill_rate", base["fill_rate"]) * 100.0, 2), "Optimal MILP": round(opt.get("value_fill_rate", opt["fill_rate"]) * 100.0, 2), "Difference": round(vfill_diff, 2)},
+                {"Operational KPI": "Cumulative Shipped Fill Rate (%)", "Heuristic Baseline": round(cfill_base, 2), "Optimal MILP": round(cfill_opt, 2), "Difference": round(cfill_diff, 2)},
             ])
+            st.caption("Fill Rate definitions: On-Time Fill Rate (FIFO) measures the share of demand met immediately in its due week without backorder, whereas Cumulative Shipped Fill Rate measures total units shipped (including late backorder catch-up) over total demand.")
             val_gap = float(opt.get("valuation_gap_pct", 0.0))
             act_wc = float(opt.get("actual_spend_avg_working_capital", opt["avg_working_capital"]))
             st.caption(f"Valuation Basis: Standard Cost (`base_unit_cost`). Actual-spend weighted-average working capital is {c_sym}{act_wc:,.2f} ({val_gap:+.2f}% vs. Standard Cost).")
@@ -442,7 +466,7 @@ def main() -> None:
                         "SKU": sku["id"],
                         "SKU Name": sku.get("name", sku["id"]),
                         "Total Demand": round(float(sum(sku["demand"])), 1),
-                        "Fill Rate (%)": round(float(sku_fr[i]) * 100.0, 2),
+                        "On-Time Fill Rate (FIFO, %)": round(float(sku_fr[i]) * 100.0, 2),
                         "Stockout Weeks": int(sku_so[i]),
                         "Total Backorder Units": round(float(np.sum(opt["backorder"][i])), 2),
                     }
@@ -492,16 +516,16 @@ def main() -> None:
             dis, surge, t_df, mono = suite["disruption"], suite["surge"], pd.DataFrame(suite["tradeoff"]), suite["monotonicity"]
             st.subheader("1. Disruption & Demand Surge Resilience")
             sup0_id = active_base_data["suppliers"][0]["id"] if active_base_data.get("suppliers") else "SUP-1"
-            _df([{"Scenario": lbl, f"Baseline Cost ({curr})": round(r["baseline"]["total_cost"], 2), f"MILP Cost ({curr})": round(r["milp"]["total_cost"], 2), f"Savings ({curr})": round(r["savings"], 2), "Savings (%)": round(r["savings_pct"], 2) if r["savings_pct"] is not None else None, "MILP Fill Rate (%)": round(r["milp"]["fill_rate"] * 100.0, 2), "MILP Orders": r["milp"]["total_orders"], "Optimal": "Yes" if r["milp"].get("optimal", True) else "Suboptimal"} if r.get("success", r["milp"].get("success")) else {"Scenario": lbl, f"Baseline Cost ({curr})": None, f"MILP Cost ({curr})": None, f"Savings ({curr})": None, "Savings (%)": None, "MILP Fill Rate (%)": None, "MILP Orders": None, "Optimal": "Failed"} for lbl, r in [(f"Supply Disruption (-50% {sup0_id}, Wk 5-7)", dis), ("Peak Demand Surge (+25%, Wk 9-12)", surge)]])
-            st.subheader("2. Safety Stock vs. Total Cost & Fill Rate Trade-Off")
+            _df([{"Scenario": lbl, f"Baseline Cost ({curr})": round(r["baseline"]["total_cost"], 2), f"MILP Cost ({curr})": round(r["milp"]["total_cost"], 2), f"Savings ({curr})": round(r["savings"], 2), "Savings (%)": round(r["savings_pct"], 2) if r["savings_pct"] is not None else None, "MILP On-Time Fill Rate (FIFO, %)": round(r["milp"]["fill_rate"] * 100.0, 2), "MILP Orders": r["milp"]["total_orders"], "Optimal": "Yes" if r["milp"].get("optimal", True) else "Suboptimal"} if r.get("success", r["milp"].get("success")) else {"Scenario": lbl, f"Baseline Cost ({curr})": None, f"MILP Cost ({curr})": None, f"Savings ({curr})": None, "Savings (%)": None, "MILP On-Time Fill Rate (FIFO, %)": None, "MILP Orders": None, "Optimal": "Failed"} for lbl, r in [(f"Supply Disruption (-50% {sup0_id}, Wk 5-7)", dis), ("Peak Demand Surge (+25%, Wk 9-12)", surge)]])
+            st.subheader("2. Safety Stock vs. Total Cost & On-Time Fill Rate (FIFO) Trade-Off")
             t_ok = t_df[t_df["success"] == True] if "success" in t_df.columns else t_df
             fig_trade = make_subplots(specs=[[{"secondary_y": True}]])
             fig_trade.add_trace(go.Scatter(x=t_ok["safety_multiplier"], y=t_ok["total_cost"], name=f"Total Cost ({curr})", mode="lines+markers", line=dict(color="#0f766e", width=3)), secondary_y=False)
             if "operating_cost" in t_ok.columns:
                 fig_trade.add_trace(go.Scatter(x=t_ok["safety_multiplier"], y=t_ok["operating_cost"], name="Operating Cost (excl. SS Penalty)", mode="lines+markers", line=dict(color="#64748b", width=2, dash="dot")), secondary_y=False)
-            fig_trade.add_trace(go.Scatter(x=t_ok["safety_multiplier"], y=t_ok["fill_rate"] * 100.0, name="Fill Rate (%)", mode="lines+markers", line=dict(color="#2563eb", width=3, dash="dash")), secondary_y=True)
+            fig_trade.add_trace(go.Scatter(x=t_ok["safety_multiplier"], y=t_ok["fill_rate"] * 100.0, name="On-Time Fill Rate (FIFO, %)", mode="lines+markers", line=dict(color="#2563eb", width=3, dash="dash")), secondary_y=True)
             fig_trade.update_yaxes(title_text=f"Cost ({curr})", secondary_y=False)
-            fig_trade.update_yaxes(title_text="Fill Rate (%)", secondary_y=True)
+            fig_trade.update_yaxes(title_text="On-Time Fill Rate (FIFO, %)", secondary_y=True)
             _chart(fig_trade, "Service Level vs. Cost Trade-Off Curve", f"Cost ({curr})", "Safety Stock Multiplier", r_margin=40)
             st.subheader("3. Fixed Ordering Cost Monotonicity")
             pts = mono.get("points") or [{"scale": 0.5, "res": mono["low"]}, {"scale": 2.0, "res": mono["high"]}]
@@ -556,6 +580,9 @@ def main() -> None:
             st.write("")
             if st.button("Run Predict-then-Optimize Pipeline", type="primary"):
                 st.session_state["pto_ready"] = True
+        live_wh_buf_pct = 0
+        if planning_mode == "Live Future Forecast & Plan":
+            live_wh_buf_pct = st.slider("Live Warehouse Capacity Buffer (%)", min_value=0, max_value=20, value=0, step=5, help="Reserves warehouse capacity headroom in Live Mode to absorb +/-20% demand forecast error.")
         st.caption("Rolling-Horizon subproblems enforce a minimum 1.5% MIP gap and 4s/week time cap for interactive responsiveness; Backtest assumes scheduled promo/holiday calendar flags are known in advance (strict_future_exog masks future price changes).")
         if st.session_state.get("pto_ready", False) and csv_valid:
             if planning_mode == "Backtest Evaluation (Holdout)":
@@ -590,17 +617,17 @@ def main() -> None:
                         m1.metric("Open-Loop PTO Cost", f"{c_sym}{pto_opt['total_cost']:,.2f}", delta=f"{'-' if pto_sav >= 0 else '+'}{c_sym}{abs(pto_sav):,.2f} ({pto_res['savings_vs_baseline_pct']:.2f}% vs. Baseline)", delta_color="inverse")
                         m2.metric("Rolling-Horizon PTO Cost", f"{c_sym}{pto_rh['total_cost']:,.2f}", delta=f"{'-' if rh_sav >= 0 else '+'}{c_sym}{abs(rh_sav):,.2f} ({pto_res['rolling_savings_vs_baseline_pct']:.2f}% vs. Baseline)", delta_color="inverse")
                         m3.metric("Perfect Foresight Oracle Cost", f"{c_sym}{pto_oracle['total_cost']:,.2f}", delta=f"RH VPI Regret: +{c_sym}{pto_res['rolling_vpi_regret']:,.2f} ({pto_res['rolling_vpi_regret_pct']:.2f}%)", delta_color="off")
-                        m4.metric("Realized Fill Rate (RH-PTO)", f"{pto_rh['fill_rate'] * 100:.2f}%", delta=f"Open-Loop: {pto_opt['fill_rate'] * 100:.2f}% | Ord: {pto_rh['total_orders']} vs. {pto_opt['total_orders']}", delta_color="off")
+                        m4.metric("Realized On-Time Fill Rate (FIFO, RH-PTO)", f"{pto_rh['fill_rate'] * 100:.2f}%", delta=f"Open-Loop: {pto_opt['fill_rate'] * 100:.2f}% | Ord: {pto_rh['total_orders']} vs. {pto_opt['total_orders']}", delta_color="off")
                     else:
                         m1, m2, m3 = st.columns(3)
                         m1.metric("Predict-then-Optimize Cost", f"{c_sym}{pto_opt['total_cost']:,.2f}", delta=f"{'-' if pto_sav >= 0 else '+'}{c_sym}{abs(pto_sav):,.2f} ({pto_res['savings_vs_baseline_pct']:.2f}% vs. Baseline)", delta_color="inverse")
                         m2.metric("Perfect Foresight Oracle Cost", f"{c_sym}{pto_oracle['total_cost']:,.2f}", delta=f"VPI Regret: +{c_sym}{pto_res['vpi_regret']:,.2f} ({pto_res['vpi_regret_pct']:.2f}%)", delta_color="off")
-                        m3.metric("Realized Fill Rate (PTO)", f"{pto_opt['fill_rate'] * 100:.2f}%", delta=f"Orders: {pto_opt['total_orders']} vs. Baseline {pto_base['total_orders']}", delta_color="off")
+                        m3.metric("Realized On-Time Fill Rate (FIFO, PTO)", f"{pto_opt['fill_rate'] * 100:.2f}%", delta=f"Orders: {pto_opt['total_orders']} vs. Baseline {pto_base['total_orders']}", delta_color="off")
                     strategy_rows = [("Order-up-to Baseline (Forecast -> Actual)", pto_base), ("Predict-then-Optimize (Open-Loop: ML -> MILP -> Actual)", pto_opt)]
                     if pto_rh is not None:
                         strategy_rows.append(("Rolling-Horizon Cost-Aware PTO (Re-Opt -> Actual)", pto_rh))
                     strategy_rows.append(("Perfect Foresight Oracle (Actual -> MILP)", pto_oracle))
-                    strat_summary_rows = [{"Strategy": lbl, f"Total Cost ({curr})": round(r["total_cost"], 2), f"Purchase ({curr})": round(r["purchase_cost"], 2), f"Fixed Order ({curr})": round(r["fixed_order_cost"], 2), f"Holding ({curr})": round(r["holding_cost"], 2), f"Backorder + SS Penalty ({curr})": round(r["backorder_cost"] + r["safety_stock_penalty"], 2), "Fill Rate (%)": round(r["fill_rate"] * 100.0, 2), "Orders": r["total_orders"], "Feasible (Actual)": "Yes" if is_plan_feasible(r) else "No"} for lbl, r in strategy_rows]
+                    strat_summary_rows = [{"Strategy": lbl, f"Total Cost ({curr})": round(r["total_cost"], 2), f"Purchase ({curr})": round(r["purchase_cost"], 2), f"Fixed Order ({curr})": round(r["fixed_order_cost"], 2), f"Holding ({curr})": round(r["holding_cost"], 2), f"Backorder + SS Penalty ({curr})": round(r["backorder_cost"] + r["safety_stock_penalty"], 2), "On-Time Fill Rate (FIFO, %)": round(r["fill_rate"] * 100.0, 2), "Orders": r["total_orders"], "Feasible (Actual)": "Yes" if is_plan_feasible(r) else "No"} for lbl, r in strategy_rows]
                     _df(strat_summary_rows)
                     if "disaggregated_orders_df" in pto_res:
                         st.subheader("Actionable SKU-Level PO Schedule (Rolling-Horizon)")
@@ -617,7 +644,7 @@ def main() -> None:
                     _render_tab4_tech_details(seg, fc, c_sym, f"**SKU Segmentation (PCA 2D Explained Variance: {seg['pca_explained_variance'] * 100:.2f}%)**", "sku_cluster_assignments.csv", "cluster_forecast_metrics.csv", "Export SKU Cluster Assignments (CSV)", "Export Forecast Metrics (CSV)", "**Per-SKU Forecast Bias & Realized Penalty Breakdown**", pto_res.get("sku_breakdown_df"))
             else:
                 with st.spinner("Running Live Future Forecast & Procurement Plan..."):
-                    live_res = cached_live_plan(service_level=float(service_alpha), mip_rel_gap=float(tab4_gap), scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, csv_bytes=csv_bytes, json_bytes=json_bytes, joint_rep=use_joint_rep, end_safety=use_end_safety, pack_size=pack_size_val, weekly_budget=weekly_budget_val, peak_receipt_cap=use_peak_receipt_cap, integer_orders=use_integer_orders, w_max=w_max, total_budget=total_budget_val, auto_clean_csv=auto_clean_csv)
+                    live_res = cached_live_plan(service_level=float(service_alpha), mip_rel_gap=float(tab4_gap), scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, csv_bytes=csv_bytes, json_bytes=json_bytes, joint_rep=use_joint_rep, end_safety=use_end_safety, pack_size=pack_size_val, weekly_budget=weekly_budget_val, peak_receipt_cap=use_peak_receipt_cap, integer_orders=use_integer_orders, w_max=w_max, total_budget=total_budget_val, auto_clean_csv=auto_clean_csv, warehouse_buffer_pct=float(live_wh_buf_pct) / 100.0)
                 if not live_res.get("success", True):
                     st.error(f"Live Planning solver error: {live_res.get('message', 'Unknown error')}")
                     if live_res.get("failed_data") is not None:
@@ -631,21 +658,30 @@ def main() -> None:
                     horizon_lv = int(live_res["horizon"])
                     _plot_tab4_forecast(fc, f_start, horizon_lv, f"Inspect Live Forecast (Future Weeks {f_start}-{f_start + horizon_lv - 1})", "{sku}: Future {horizon}-Week Demand Forecast", service_alpha, "forecasts", "Point Forecast", "cost_aware_forecasts", "Cost-Aware Plan Demand", first_dash="dash")
                     st.subheader("Recommended Future Procurement Plan")
+                    st.info(f"Rolling-Horizon Execution Guide: Commit only **Week {f_start} (Frozen Wk 1)** purchase orders now; treat Weeks {f_start + 1}–{f_start + horizon_lv - 1} as tentative projections to re-optimize next week as actual demand arrives.")
                     lm1, lm2, lm3, lm4 = st.columns(4)
                     lm1.metric("Planned MILP Total Cost", f"{c_sym}{live_plan['total_cost']:,.2f}")
                     lm2.metric("Planned Orders (Lines / POs)", f"{live_plan['total_orders']} / {live_plan.get('total_po_shipments', live_plan['total_orders'])}")
                     lm3.metric("Planned Peak Warehouse", f"{live_plan['peak_warehouse']:,.1f} {vol_u}")
-                    lm4.metric("Expected Fill Rate", f"{live_plan['fill_rate'] * 100:.2f}%")
+                    lm4.metric("Expected On-Time Fill Rate (FIFO)", f"{live_plan['fill_rate'] * 100:.2f}%")
                     live_sched = _build_schedule_rows(live_plan, live_data, start_week=f_start)
-                    st.markdown("#### Disaggregated SKU-Level PO Schedule (Actionable)")
-                    _df(live_res["disaggregated_orders_df"])
+                    dis_lv_df = live_res["disaggregated_orders_df"]
+                    wk1_df = live_res.get("wk1_action_df")
+                    if wk1_df is None:
+                        wk1_df = dis_lv_df[dis_lv_df["Order Week"] == f"Wk {f_start}"].reset_index(drop=True)
+                    st.markdown(f"#### Frozen Week {f_start} Actionable POs (Commit Now)")
+                    wk1_spend = float(wk1_df["Est Purchase Spend"].sum()) if not wk1_df.empty else 0.0
+                    st.caption(f"Wk {f_start} immediate commitment: {len(wk1_df)} SKU line(s), Est. Purchase Spend {c_sym}{wk1_spend:,.2f}.")
+                    _df(wk1_df)
+                    st.markdown("#### Disaggregated SKU-Level PO Schedule (Full Horizon)")
+                    _df(dis_lv_df)
                     ld1, ld2, ld3 = st.columns(3)
                     with ld1:
                         st.download_button("Export Live Cluster Schedule (CSV)", data=_to_csv_bytes(live_sched), file_name="live_cluster_po_schedule.csv", mime="text/csv")
                     with ld2:
                         st.download_button("Export Live SKU-Level PO Schedule (CSV)", data=_to_csv_bytes(live_res["disaggregated_orders_df"]), file_name="live_sku_po_schedule.csv", mime="text/csv")
                     with ld3:
-                        live_summary = [{"Metric": "Planned MILP Total Cost", "Value": round(live_plan["total_cost"], 2)}, {"Metric": "Planned Orders", "Value": int(live_plan["total_orders"])}, {"Metric": f"Planned Peak Warehouse ({vol_u})", "Value": round(live_plan["peak_warehouse"], 2)}, {"Metric": "Expected Fill Rate (%)", "Value": round(live_plan["fill_rate"] * 100.0, 2)}]
+                        live_summary = [{"Metric": "Planned MILP Total Cost", "Value": round(live_plan["total_cost"], 2)}, {"Metric": "Planned Orders", "Value": int(live_plan["total_orders"])}, {"Metric": f"Planned Peak Warehouse ({vol_u})", "Value": round(live_plan["peak_warehouse"], 2)}, {"Metric": "Expected On-Time Fill Rate (FIFO, %)", "Value": round(live_plan["fill_rate"] * 100.0, 2)}]
                         st.download_button("Export Live SKU PO Plan (.xlsx)", data=_build_tab4_excel_bytes(live_summary, live_res["disaggregated_orders_df"]), file_name="tab4_live_sku_po_plan.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
                     _render_tab4_tech_details(seg, fc, c_sym, f"**Full-History SKU Segmentation ({live_res['train_weeks']} Weeks, PCA 2D Var: {seg['pca_explained_variance'] * 100:.2f}%)**", "live_sku_clusters.csv", "live_forecast_metrics.csv", "Export Live SKU Clusters (CSV)", "Export Live Forecast Metrics (CSV)", "**Cluster-Level Procurement Schedule**", live_sched)
 

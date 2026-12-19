@@ -3,7 +3,7 @@ import copy
 import numpy as np
 import pandas as pd
 
-from src.baseline import solve_heuristic_baseline
+from src.baseline import solve_heuristic_baseline, solve_silver_meal_baseline
 from src.model import (
     diagnose_infeasibility,
     evaluate_plan,
@@ -466,3 +466,35 @@ def test_solve_milp_reports_achieved_gap() -> None:
     assert res["optimal"] is True
     assert res["achieved_gap"] is not None
     assert res["achieved_gap"] <= 1e-4 + 1e-6
+
+
+def test_silver_meal_baseline_beats_order_up_to_and_respects_policies() -> None:
+    sc = load_sc_data()
+    base = solve_heuristic_baseline(sc)
+    sm = solve_silver_meal_baseline(sc)
+    milp = solve_milp(sc, mip_rel_gap=1e-3, time_limit=20.0)
+    assert is_plan_feasible(sm)
+    assert milp["total_cost"] <= sm["total_cost"] + 1e-4
+    assert sm["total_cost"] <= base["total_cost"] + 1e-4
+    assert sm["total_orders"] <= base["total_orders"]
+
+    pol = _apply_policy(sc, joint_rep=True, end_safety=False, pack_size=5.0, weekly_budget=18000.0, peak_receipt_cap=True)
+    sm_pol = solve_silver_meal_baseline(pol)
+    assert is_plan_feasible(sm_pol)
+    assert sm_pol["warehouse_ok"] and sm_pol["peak_receipt_ok"] and sm_pol["pack_ok"] and sm_pol["budget_ok"]
+
+
+def test_evaluate_plan_cumulative_vs_ontime_fill_rate() -> None:
+    sc = _tiny_sc_data()
+    sc["horizon"] = 2
+    sc["suppliers"][0]["lead_time"] = 0
+    sc["suppliers"][0]["weekly_capacity"] = [100.0, 100.0]
+    sc["skus"][0]["demand"] = [10.0, 10.0]
+    sc["skus"][0]["initial_inventory"] = 0.0
+    q = np.zeros((1, 1, 2), dtype=float)
+    q[0, 0, 0] = 4.0
+    q[0, 0, 1] = 16.0
+    ev = evaluate_plan(sc, q)
+    assert abs(ev["fill_rate"] - 0.7) <= 1e-9
+    assert abs(ev["cumulative_fill_rate"] - 1.0) <= 1e-9
+    assert 0.0 <= ev["fill_rate"] < ev["cumulative_fill_rate"] <= 1.0

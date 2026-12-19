@@ -360,3 +360,17 @@ def test_scale_mismatch_warning_on_unscaled_uci() -> None:
     warns = detect_scale_mismatch(seg_raw["cluster_series"], sc, train_weeks=92, scale_to_base=False)
     assert len(warns) >= 1
     assert any("Scale mismatch" in w for w in warns)
+
+
+def test_live_plan_warehouse_buffer_and_wk1_action_df() -> None:
+    from src.predict_optimize import run_live_plan
+
+    sc = load_sc_data()
+    res = run_live_plan(service_level=0.95, mip_rel_gap=5e-3, base_data=sc, warehouse_buffer_pct=0.10)
+    assert res["success"] is True
+    expected_cap = round(float(sc["warehouse_capacity"]) * 0.90, 2)
+    assert abs(res["effective_warehouse_capacity"] - expected_cap) <= 1e-6
+    assert res["live_plan"]["peak_warehouse"] <= expected_cap + 1e-4
+    wk1_df = res["wk1_action_df"]
+    assert not wk1_df.empty
+    assert set(wk1_df["Order Week"].unique()) == {f"Wk {res['forecast_start_week']}"}

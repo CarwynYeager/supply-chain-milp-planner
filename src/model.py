@@ -198,6 +198,8 @@ def evaluate_plan(data: dict, q: np.ndarray, arrays: dict | None = None) -> dict
     ccc_proxy_days = float(dio_days - dpo_days)
     sup_u, tot_d = np.sum(q_eff, axis=1), float(np.sum(a["demands"]))
     fill = max(0.0, min(1.0, 1.0 - float(np.sum(unmet)) / tot_d)) if tot_d > 0 else 1.0
+    tot_oblig = tot_d + float(np.sum(a["init_bo"]))
+    cumulative_fill_rate = max(0.0, min(1.0, float(np.sum(shipped)) / tot_oblig)) if tot_oblig > 1e-12 else 1.0
     sku_dem = np.sum(a["demands"], axis=1)
     sku_unmet = np.sum(unmet, axis=1)
     sku_fill_rates = np.where(sku_dem > 1e-9, np.clip(1.0 - sku_unmet / np.maximum(sku_dem, 1e-9), 0.0, 1.0), 1.0)
@@ -246,7 +248,7 @@ def evaluate_plan(data: dict, q: np.ndarray, arrays: dict | None = None) -> dict
         "weekly_cash_outflow": weekly_cash_outflow.tolist(), "post_horizon_payables": float(post_horizon_payables),
         "total_orders": int(np.sum(delta)), "total_po_shipments": int(np.sum(z)) if z is not None else int(np.sum(delta)),
         "orders_per_supplier": {data["suppliers"][s]["id"]: int(np.sum(delta[s])) for s in range(S)},
-        "fill_rate": float(fill), "value_fill_rate": float(value_fill_rate),
+        "fill_rate": float(fill), "cumulative_fill_rate": float(cumulative_fill_rate), "value_fill_rate": float(value_fill_rate),
         "sku_fill_rates": sku_fill_rates, "sku_stockout_weeks": sku_stockout_weeks,
         "supplier_capacity_util": supplier_capacity_util, "supplier_weekly_util": supplier_weekly_util,
         "peak_warehouse": float(max(wh_u)) if wh_u else 0.0,

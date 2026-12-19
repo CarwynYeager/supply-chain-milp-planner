@@ -714,10 +714,11 @@ def run_predict_then_optimize(service_level: float = 0.95, mip_rel_gap: float = 
     }
 
 
-def run_live_plan(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_limit: float = 60.0, history_df: pd.DataFrame | None = None, base_data: dict | None = None, scale_to_base: bool = True, strict_future_exog: bool = True) -> dict:
+def run_live_plan(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_limit: float = 60.0, history_df: pd.DataFrame | None = None, base_data: dict | None = None, scale_to_base: bool = True, strict_future_exog: bool = True, warehouse_buffer_pct: float = 0.0) -> dict:
     history_df, base_data, horizon, total_weeks, p_lead, cost_ratios = _prepare_pto_inputs(history_df, base_data)
     if total_weeks < 24:
         return {"success": False, "message": f"History needs at least 24 weeks for live planning (got {total_weeks})."}
+    buf = min(max(float(warehouse_buffer_pct), 0.0), 0.50)
     seg = segment_skus(history_df, train_weeks=total_weeks, base_data=base_data, scale_to_base=scale_to_base, strict_future_exog=strict_future_exog)
     scale_warnings = detect_scale_mismatch(seg["cluster_series"], base_data, train_weeks=total_weeks, scale_to_base=scale_to_base)
     exog_cols = [c for c in EXOG_COLS if c in history_df.columns]
@@ -738,6 +739,12 @@ def run_live_plan(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_l
         ext_exog[c_id] = np.vstack([ex, fut_ex]) if ex.shape[1] > 0 else np.zeros((total_weeks + horizon, 0), dtype=float)
     fc = forecast_cluster_demands(ext_series, train_weeks=total_weeks, horizon=horizon, service_level=service_level, lead_times={s["id"]: p_lead for s in base_data["skus"]}, cluster_exog=ext_exog, cost_ratios=cost_ratios, live_mode=True)
     live_data = copy.deepcopy(base_data)
+    if buf > 0.0:
+        nominal_w_max = float(live_data["warehouse_capacity"])
+        live_data["warehouse_capacity"] = round(nominal_w_max * (1.0 - buf), 2)
+        warnings.append(
+            f"Live warehouse buffer ({buf * 100:.0f}%) active: planning cap reduced from {nominal_w_max:,.1f} to {live_data['warehouse_capacity']:,.1f} {live_data.get('volume_unit', 'm3')} to absorb forecast error."
+        )
     for sku in live_data["skus"]:
         cid = sku["id"]
         sku["demand"] = fc["cost_aware_forecasts"][cid].tolist()
@@ -746,10 +753,14 @@ def run_live_plan(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_l
     if not live_plan.get("success"):
         return {"success": False, "message": live_plan.get("message") or "Live MILP solve failed", "failed_data": live_data}
     disaggregated_orders_df = disaggregate_cluster_orders(live_plan["q"], live_data, history_df, seg, train_weeks=total_weeks, start_week=total_weeks + 1)
+    wk1_label = f"Wk {total_weeks + 1}"
+    wk1_action_df = disaggregated_orders_df[disaggregated_orders_df["Order Week"] == wk1_label].reset_index(drop=True)
     return {
         "success": True, "train_weeks": total_weeks, "horizon": horizon, "forecast_start_week": total_weeks + 1,
+        "warehouse_buffer_pct": buf, "effective_warehouse_capacity": float(live_data["warehouse_capacity"]),
         "segmentation": seg, "forecasting": fc, "live_data": live_data, "live_plan": live_plan,
-        "disaggregated_orders_df": disaggregated_orders_df, "data_warnings": audit_retail_history(history_df), "warnings": warnings + scale_warnings, "scale_warnings": scale_warnings,
+        "disaggregated_orders_df": disaggregated_orders_df, "wk1_action_df": wk1_action_df,
+        "data_warnings": audit_retail_history(history_df), "warnings": warnings + scale_warnings, "scale_warnings": scale_warnings,
     }
 
 
