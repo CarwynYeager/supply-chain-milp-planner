@@ -109,29 +109,29 @@ $$\min \sum_{s,i,t} \left( c_{s,i} q_{s,i,t} + K_s \delta_{s,i,t} \right) + \sum
 
 Executed via `python -m src.run_comparison` (`mip_rel_gap = 1e-4`):
 
-| Metric | Order-up-to Safety Stock Baseline | Optimal MILP (HiGHS) | Impact |
-| :--- | :---: | :---: | :---: |
-| **Total Operating Cost** | `$125,951.08` | **`$96,422.19`** | **`-$29,528.89` (`-23.44%`)** |
-| **Total Orders Placed** | `62` (`59` SUP-1, `3` SUP-2) | **`13`** (`11` SUP-1, `2` SUP-2) | **`-49` orders (`-79.0%`)** |
-| **Demand Fill Rate** | `100.00%` | `99.80%` | `-0.20 pp` |
-| **Peak Warehouse Usage** | `410.3 m³` (`22.8%` of cap) | `1,419.2 m³` (`78.8%` of cap) | Uses `1,008.9 m³` buffer for batching |
-| **Avg. Working Capital Tied Up** | `$4,905.00` | `$15,089.67` | `+$10,184.67` (cycle-stock batching) |
-| **Avg. Weeks of Supply (WOS)** | `0.57 wks` | `1.76 wks` | `+1.19 wks` |
-| **Inventory Turnover (Annualized)** | `90.81x` | `29.49x` | `-61.32x` |
-| **Solve Time** | `0.016s` | `7.816s` | Exact global MILP within `0.01%` gap |
+| Metric | Order-up-to Baseline | Silver-Meal Baseline | Optimal MILP (HiGHS) | MILP vs. Order-up-to |
+| :--- | :---: | :---: | :---: | :---: |
+| **Total Operating Cost** | `$125,951.08` | `$111,112.02` | **`$96,422.19`** | **`-$29,528.89` (`-23.44%`)** |
+| **Total Orders Placed** | `62` (`59` SUP-1, `3` SUP-2) | `20` | **`13`** (`11` SUP-1, `2` SUP-2) | **`-49` orders (`-79.0%`)** |
+| **On-Time Fill Rate (FIFO)** | `100.00%` | `100.00%` | `99.80%` | `-0.20 pp` |
+| **Peak Warehouse Usage** | `410.3 m³` (`22.8%` of cap) | `1,800.0 m³` (`100.0%` of cap) | `1,419.2 m³` (`78.8%` of cap) | Uses `1,008.9 m³` buffer for batching |
+| **Avg. Working Capital Tied Up** | `$4,905.00` | `$21,329.97` | `$15,089.67` | `+$10,184.67` (cycle-stock batching) |
+| **Avg. Weeks of Supply (WOS)** | `0.57 wks` | `2.49 wks` | `1.76 wks` | `+1.19 wks` |
+| **Inventory Turnover (Annualized)** | `90.81x` | `20.88x` | `29.49x` | `-61.32x` |
+| **Solve Time** | `0.016s` | `—` | `7.816s` | Exact global MILP within `0.01%` gap |
 
-*Supply Chain Trade-off Note:* Higher Inventory Turnover (`90.81x`) in the heuristic baseline is an artifact of frequent small orders (`62` POs) that inflate fixed setup spend (`$36,360.00`). MILP intentionally holds `1.76` weeks of supply (`$15,089.67` average working capital, well inside `78.8%` warehouse capacity) to slash total operating cost by `23.44%`.
+*Supply Chain Trade-off Note:* Higher Inventory Turnover (`90.81x`) in the Order-up-to heuristic baseline is an artifact of frequent small orders (`62` POs) that inflate fixed setup spend (`$36,360.00`). Even against the dynamic **Silver-Meal Baseline** (`$111,112.02`, `20` orders, `100.0%` peak warehouse), MILP saves **`$14,689.83` (`-13.22%`)** while keeping peak warehouse usage at `78.8%`.
 
 ### Cost Breakdown (USD)
 
-| Cost Component | Baseline | Optimal MILP | Difference |
-| :--- | ---: | ---: | ---: |
-| Purchase Cost | `$88,143.68` | `$83,994.24` | `-$4,149.44` |
-| Fixed Order Cost | `$36,360.00` | `$7,240.00` | `-$29,120.00` |
-| Holding Cost | `$1,447.40` | `$4,433.30` | `+$2,985.90` |
-| Backorder Penalty | `$0.00` | `$120.00` | `+$120.00` |
-| Safety Stock Penalty | `$0.00` | `$634.65` | `+$634.65` |
-| **Total Cost** | **`$125,951.08`** | **`$96,422.19`** | **`-$29,528.89`** |
+| Cost Component | Order-up-to Baseline | Silver-Meal Baseline | Optimal MILP | Diff vs. Order-up-to |
+| :--- | ---: | ---: | ---: | ---: |
+| Purchase Cost | `$88,143.68` | `$95,032.58` | `$83,994.24` | `-$4,149.44` |
+| Fixed Order Cost | `$36,360.00` | `$9,700.00` | `$7,240.00` | `-$29,120.00` |
+| Holding Cost | `$1,447.40` | `$6,379.44` | `$4,433.30` | `+$2,985.90` |
+| Backorder Penalty | `$0.00` | `$0.00` | `$120.00` | `+$120.00` |
+| Safety Stock Penalty | `$0.00` | `$0.00` | `$634.65` | `+$634.65` |
+| **Total Cost** | **`$125,951.08`** | **`$111,112.02`** | **`$96,422.19`** | **`-$29,528.89`** |
 
 ---
 
@@ -169,10 +169,10 @@ Executed via `python -m src.stress_test` (`mip_rel_gap = 1e-3`):
 
 The Streamlit + Plotly application provides interactive decision support across four tabs, backed by a sidebar with custom JSON upload (dynamic `currency_unit` / `volume_unit`), scenario presets/sliders, `MIP Relative Gap`, and **`Operational Policy Controls (Optional)`** (Joint Replenishment, End-of-Horizon Safety Stock, Mid-Week Receipt Cap, Enforce Integer Order Quantities, Case-Pack Lot Multiple, Weekly & Total Spend Budget Caps — all OFF by default, propagated across Tabs 1–4):
 
-1. **MILP vs. Baseline:** Cost breakdown bar chart, supplier order allocation chart, side-by-side financial table, and Supply Chain & Cash Conversion KPIs (*Avg. Working Capital Tied Up*, *Avg. In-Transit Capital*, *Avg. WOS (Shipped COGS)*, *Annualized Inventory Turnover*, *Days Inventory Outstanding (DIO)*, *Days Payable Outstanding (DPO)*, *Cash Conversion Cycle Proxy (DIO - DPO)*, *Value-Weighted Fill Rate*).
+1. **MILP vs. Baseline:** Cost breakdown bar chart, supplier order allocation chart, side-by-side financial table comparing **Order-up-to Baseline**, **Silver-Meal Baseline**, and **Optimal MILP**, and Supply Chain & Cash Conversion KPIs (*Avg. Working Capital Tied Up*, *Avg. In-Transit Capital*, *Avg. WOS (Shipped COGS)*, *Annualized Inventory Turnover*, *Days Inventory Outstanding (DIO)*, *Days Payable Outstanding (DPO)*, *Cash Conversion Cycle Proxy (DIO - DPO)*, *Value-Weighted On-Time Fill Rate (FIFO)*, *Cumulative Shipped Fill Rate*).
 2. **Inventory, Orders & Warehouse:** Weekly warehouse utilization vs. `W_max` threshold line, mid-week receiving peak & end-of-horizon drawdown alerts, high-utilization alert table (`>= 75%` / `>= 90%`), SKU ending-inventory trajectories, **SKU-Level Service & Stockout Summary**, **Supplier Capacity Utilization & Payment-Terms Lagged Cash Outflow Schedule**, full ERP-ready procurement order schedule (`SKU Name`, `Lead Time`, `MOQ`, `Case-Pack`, `PO Status`, `PO Ref ID`, `Order Date`, `Expected Arrival Date`, `UoM`), CSV exports, and one-click **Export Procurement Plan (`.xlsx`)** (3 formula-driven sheets: *Executive KPIs*, *PO Schedule*, *Weekly Inventory & Capacity*).
 3. **Stress-Test & Trade-Off:** One-click execution of the full Phase 4 resilience & sensitivity suite (at `0.1%` MIP gap matching README benchmarks) with an interactive dual-axis *Service Level vs. Total Cost* curve.
-4. **Predict-then-Optimize (ML + MILP):** End-to-end 3-layer retail planning workflow (`60` SKUs $\times$ `104` weeks) supporting both **Backtest Evaluation (Holdout)** and **Live Future Forecast & Plan** modes, strict CSV schema validation (plus optional **Auto-clean dirty CSV** toggle for negative returns/missing prices), automatic **Data Quality Notice** warnings, **Strict Future Exog** enabled by default (masks future price look-ahead; Backtest assumes scheduled `is_promo`/`is_holiday` calendar flags are known), Rolling-Horizon subproblem bounds (`>= 1.5%` gap, `<= 4s/week`), Forecast vs. Actual chart, 4-way realized cost comparison, disaggregated **SKU-Level PO Schedule** with **MOQ / Pack Advisory** checks, CSV + **`.xlsx`** exports, and a collapsed **`Technical Details (Advanced)`** expander for model diagnostics.
+4. **Predict-then-Optimize (ML + MILP):** End-to-end 3-layer retail planning workflow (`60` SKUs $\times$ `104` weeks) supporting both **Backtest Evaluation (Holdout)** and **Live Future Forecast & Plan** modes (featuring **`Live Warehouse Capacity Buffer (%)`** `0–20%`, a Rolling-Horizon commitment guide, and a dedicated **`Frozen Week N Actionable POs (Commit Now)`** table), strict CSV schema validation (plus optional **Auto-clean dirty CSV** toggle for negative returns/missing prices), automatic **Data Quality Notice** & **scale_warnings** alerts, **Strict Future Exog** enabled by default (masks future price look-ahead; Backtest assumes scheduled `is_promo`/`is_holiday` calendar flags are known), Rolling-Horizon subproblem bounds (`>= 1.5%` gap, `<= 4s/week`), Forecast vs. Actual chart, 4-way realized cost comparison, disaggregated **SKU-Level PO Schedule** with **MOQ / Pack Advisory** checks, CSV + **`.xlsx`** exports, and a collapsed **`Technical Details (Advanced)`** expander for model diagnostics.
 
 ---
 
@@ -228,7 +228,7 @@ supply-chain-milp-planner/
 ├── src/
 │   ├── __init__.py
 │   ├── model.py                                # MILP formulation (HiGHS), KPIs (WOS/DIO/DPO/CCC) & plan evaluator
-│   ├── baseline.py                             # Order-up-to safety stock heuristic baseline
+│   ├── baseline.py                             # Order-up-to safety stock & Silver-Meal dynamic lot-sizing baselines
 │   ├── reporting.py                            # CSV normalization, data quality audit & .xlsx export builders
 │   ├── star_schema.py                          # SQLite Star Schema (4 Dim, 4 Fact) & Power BI CSV exporter
 │   ├── run_comparison.py                       # CLI benchmark script
@@ -281,7 +281,7 @@ python -m streamlit run app.py
 # 5. Build SQLite Star Schema & Power BI CSVs (4 Dim, 4 Fact tables)
 python -m src.star_schema
 
-# 6. Run Automated Verification Suite (97 pytest cases incl. Hypothesis property-based invariants)
+# 6. Run Automated Verification Suite (104 pytest cases incl. 36 Hypothesis property-based invariants)
 python -m pytest tests -v
 
 # 7. Run End-to-End Runtime & UI Smoke Check (RUNTIME_VERIFY_PASS=True)
