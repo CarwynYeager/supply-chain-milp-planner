@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 
 from hypothesis import given, settings, strategies as st
+from tests._hyp import ex
 import numpy as np
 from openpyxl import load_workbook
 import pandas as pd
@@ -134,7 +135,7 @@ def _two_by_two_data(
     }
 
 
-@settings(max_examples=25, deadline=None)
+@settings(max_examples=ex(25), deadline=None)
 @given(
     horizon=st.integers(min_value=4, max_value=5),
     joint_rep=st.booleans(),
@@ -209,7 +210,7 @@ def test_prop_evaluate_plan_lagged_cash_outflow_and_kpi_conservation(
         assert res["valuation_gap_pct"] == pytest.approx(0.0, abs=1e-9)
 
 
-@settings(max_examples=25, deadline=None)
+@settings(max_examples=ex(25), deadline=None)
 @given(
     field=st.sampled_from([
         "horizon",
@@ -253,7 +254,7 @@ def test_prop_validate_sc_data_edge_rejections(field, bad_val):
     assert isinstance(msg, str) and len(msg) > 0
 
 
-@settings(max_examples=10, deadline=None)
+@settings(max_examples=ex(10), deadline=None)
 @given(
     total_budget=st.sampled_from([None, 500.0, 1500.0]),
     lead0=st.integers(min_value=0, max_value=4),
@@ -281,7 +282,7 @@ def test_prop_solve_milp_total_budget_and_cache_parity(total_budget, lead0, peak
         assert np.allclose(r_cached_2["q"], r_uncached["q"], atol=1e-6)
 
 
-@settings(max_examples=8, deadline=None)
+@settings(max_examples=ex(8), deadline=None)
 @given(
     mode=st.sampled_from(["total_budget", "weekly_budget", "tight_wh", "peak_receipt"]),
 )
@@ -307,7 +308,7 @@ def test_prop_diagnose_infeasibility_non_empty(mode):
     assert all(isinstance(msg, str) and len(msg) > 0 for msg in diag)
 
 
-@settings(max_examples=20, deadline=None)
+@settings(max_examples=ex(20), deadline=None)
 @given(
     joint_rep=st.booleans(),
     peak_cap=st.booleans(),
@@ -345,7 +346,7 @@ def test_prop_baseline_universal_nonterminal_feasibility(
     assert res["pack_ok"]
 
 
-@settings(max_examples=30, deadline=None)
+@settings(max_examples=ex(30), deadline=None)
 @given(
     weeks=st.lists(st.sampled_from([1, 2, 0, -3, 1.5, float("nan"), float("inf"), -float("inf"), "bad"]), min_size=4, max_size=12),
     skus=st.lists(st.sampled_from(["SKU_A", "SKU_B", "", "nan", " SKU_A "]), min_size=4, max_size=12),
@@ -382,7 +383,7 @@ def test_prop_clean_retail_history_invariants_and_idempotency(
         assert all(v == 0 for v in rep2.values())
 
 
-@settings(max_examples=25, deadline=None)
+@settings(max_examples=ex(25), deadline=None)
 @given(
     offsets=st.lists(st.integers(min_value=0, max_value=30), min_size=3, max_size=15),
 )
@@ -405,7 +406,7 @@ def test_prop_normalize_retail_history_date_monotonicity_and_idempotency(offsets
     assert out2.equals(out)
 
 
-@settings(max_examples=10, deadline=None)
+@settings(max_examples=ex(10), deadline=None)
 @given(
     all_zero=st.booleans(),
     c_lo=st.floats(min_value=0.0, max_value=0.75, allow_nan=False, allow_infinity=False),
@@ -433,7 +434,7 @@ def test_prop_forecast_cost_ratio_monotonicity_and_zero_guard(all_zero, c_lo, c_
             assert res_lo["actuals"][cid] is None
 
 
-@settings(max_examples=20, deadline=None)
+@settings(max_examples=ex(20), deadline=None)
 @given(
     q_vals=st.lists(st.integers(min_value=0, max_value=80), min_size=4, max_size=4),
     zero_dem=st.booleans(),
@@ -475,7 +476,7 @@ def test_prop_disaggregate_cluster_orders_conservation(q_vals, zero_dem, has_uni
         assert r["Est Purchase Spend"] == pytest.approx(round(r["Allocated Qty"] * r["Est Unit Cost"], 2), abs=1e-6)
 
 
-@settings(max_examples=25, deadline=None)
+@settings(max_examples=ex(25), deadline=None)
 @given(
     target_qty=st.integers(min_value=24, max_value=200),
     sku_moq=st.sampled_from([10.0, 20.0, 30.0]),
@@ -507,7 +508,7 @@ def test_prop_disaggregate_enforce_sku_lot_rules_invariants(target_qty, sku_moq,
     assert (out["MOQ / Pack Advisory"] == "OK").all()
 
 
-@settings(max_examples=25, deadline=None)
+@settings(max_examples=ex(25), deadline=None)
 @given(
     rows_n=st.integers(min_value=2, max_value=3),
     cols_n=st.integers(min_value=2, max_value=3),
@@ -540,7 +541,7 @@ def test_prop_json_roundtrip_ndarrays_and_scalars(rows_n, cols_n, arr_flat, arr_
     assert isinstance(restored["na_df"], pd.DataFrame) and len(restored["na_df"]) == 2
 
 
-@settings(max_examples=15, deadline=None)
+@settings(max_examples=ex(15), deadline=None)
 @given(
     joint_rep=st.booleans(),
     line_cost=st.sampled_from([0.0, 15.0]),
@@ -622,7 +623,7 @@ def test_prop_schedule_rows_and_excel_exports_parity(joint_rep, line_cost, curre
         assert ws4.cell(row=2, column=13).value == "=I2*K2"
 
 
-@settings(max_examples=3, deadline=None)
+@settings(max_examples=ex(3), deadline=None)
 @given(
     joint_rep=st.booleans(),
     w_max=st.sampled_from([1500.0, 2200.0]),
@@ -662,7 +663,7 @@ def test_prop_star_schema_fk_and_conservation(joint_rep, w_max, fixed_mult):
             conn.close()
 
 
-@settings(max_examples=20, deadline=None)
+@settings(max_examples=ex(20), deadline=None)
 @given(
     dis_fac=st.floats(min_value=0.3, max_value=1.5, allow_nan=False, allow_infinity=False),
     surge_fac=st.floats(min_value=0.5, max_value=1.8, allow_nan=False, allow_infinity=False),
@@ -696,7 +697,7 @@ def test_prop_mutate_scenario_immutability_and_budget_clearing(
     assert ok, err
 
 
-@settings(max_examples=30, deadline=None)
+@settings(max_examples=ex(30), deadline=None)
 @given(
     raw=st.one_of(
         st.binary(min_size=0, max_size=64),
@@ -728,7 +729,7 @@ def test_prop_app_parse_json_upload_and_no_policy(
     assert _no_policy(joint_rep, end_safety, pack_size, wb, peak_cap, int_orders, tb) is expected
 
 
-@settings(max_examples=25, deadline=None)
+@settings(max_examples=ex(25), deadline=None)
 @given(
     field=st.sampled_from(["demand", "weekly_capacity"]),
     extra_valid=st.integers(min_value=0, max_value=2),
@@ -748,7 +749,7 @@ def test_prop_nonneg_list_rejects_trailing_invalid_elements(
     assert ok is False and isinstance(msg, str) and len(msg) > 0
 
 
-@settings(max_examples=12, deadline=None)
+@settings(max_examples=ex(12), deadline=None)
 @given(
     lead=st.integers(min_value=0, max_value=2),
     d0=st.floats(min_value=10.0, max_value=60.0, allow_nan=False, allow_infinity=False),
@@ -808,7 +809,7 @@ def test_prop_big_m_generalized_late_in_transit_and_pack_size_bounds(
         assert res["q"][0, 0, 0] >= sum(demands[: lead + 1]) + bo_r - 1e-4
 
 
-@settings(max_examples=8, deadline=None)
+@settings(max_examples=ex(8), deadline=None)
 @given(init_bo=st.floats(min_value=10.0, max_value=200.0, allow_nan=False, allow_infinity=False))
 def test_prop_diagnose_infeasibility_relaxes_supplier_with_init_bo_only(init_bo: float) -> None:
     sc = {
@@ -847,7 +848,7 @@ def test_prop_diagnose_infeasibility_relaxes_supplier_with_init_bo_only(init_bo:
     assert any("supplier" in b.lower() for b in bottlenecks)
 
 
-@settings(max_examples=15, deadline=None)
+@settings(max_examples=ex(15), deadline=None)
 @given(
     ps=st.sampled_from([0.25, 0.5, 1.5, 2.5, 3.0, 4.0]),
     int_orders=st.booleans(),
@@ -872,7 +873,7 @@ def test_prop_baseline_pack_size_and_integer_orders_lcm_parity(
         assert np.all(np.abs(nonzero - np.round(nonzero)) <= 1e-6)
 
 
-@settings(max_examples=15, deadline=None)
+@settings(max_examples=ex(15), deadline=None)
 @given(
     bad_sl=st.sampled_from([-1.0, 0.0, 1.0, 1.5, float("nan"), float("inf"), float("-inf")]),
     train_weeks=st.integers(min_value=14, max_value=22),
@@ -899,7 +900,7 @@ def test_prop_forecast_service_level_guard_and_short_cv_stability(
     assert np.isfinite(m_clean["ML Safety Stock"]) and m_clean["ML Safety Stock"] >= 0.0
 
 
-@settings(max_examples=15, deadline=None)
+@settings(max_examples=ex(15), deadline=None)
 @given(
     preset=st.sampled_from(list(PRESETS.keys()) + ["Custom What-If"]),
     d_sup=st.sampled_from([0.0, 0.05, -0.1]),
@@ -968,7 +969,7 @@ def test_prop_preset_cache_5param_completeness_and_zero_cost_pair_guard(
         assert res["savings_pct"] is not None and np.isfinite(res["savings_pct"])
 
 
-@settings(max_examples=3, deadline=None)
+@settings(max_examples=ex(3), deadline=None)
 @given(offset=st.sampled_from([0, 10, 53]))
 def test_prop_star_schema_shifted_start_week_alignment(offset):
     base = load_sc_data()
@@ -995,7 +996,7 @@ def test_prop_star_schema_shifted_start_week_alignment(offset):
             conn.close()
 
 
-@settings(max_examples=20, deadline=None)
+@settings(max_examples=ex(20), deadline=None)
 @given(
     min_skus=st.integers(min_value=2, max_value=4),
     pad_left=st.integers(min_value=1, max_value=3),
@@ -1026,7 +1027,7 @@ def test_prop_validate_retail_history_category_na_and_stripped_sku_count(min_sku
     assert validate_retail_history(df_pad, min_skus=min_skus, min_weeks=2)[0] is False
 
 
-@settings(max_examples=12, deadline=None)
+@settings(max_examples=ex(12), deadline=None)
 @given(
     pack_size=st.sampled_from([None, 0.5, 1.5, 2.5, 4.0, 6.0]),
     joint_rep=st.booleans(),
@@ -1067,7 +1068,7 @@ def test_prop_pack_size_substitution_and_integer_orders_monotonicity(
         assert r_cont["total_cost"] <= r_int["total_cost"] * (1.0 + 1e-3) + 1e-5
 
 
-@settings(max_examples=12, deadline=None)
+@settings(max_examples=ex(12), deadline=None)
 @given(
     init_inv0=st.sampled_from([10.0, 40.0, 80.0]),
     w_max=st.sampled_from([30.0, 60.0, 400.0]),
@@ -1109,7 +1110,7 @@ def test_prop_warehouse_slack_validation_feasibility_and_cache_isolation(
         assert r_slack["warehouse_slack_used"] is True or init_vol > w_max + 1e-6
 
 
-@settings(max_examples=25, deadline=None)
+@settings(max_examples=ex(25), deadline=None)
 @given(
     p_low=st.sampled_from([2.0, 5.0, 10.0]),
     p_high=st.sampled_from([50.0, 120.0, 200.0]),

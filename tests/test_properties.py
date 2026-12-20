@@ -2,6 +2,7 @@ import copy
 import io
 
 from hypothesis import given, settings, strategies as st
+from tests._hyp import ex
 import numpy as np
 from openpyxl import load_workbook
 import pandas as pd
@@ -15,7 +16,7 @@ from src.predict_optimize import forecast_cluster_demands
 from src.stress_test import mutate_scenario
 
 
-@settings(max_examples=8, deadline=None)
+@settings(max_examples=ex(8), deadline=None)
 @given(
     disruption_factor=st.floats(min_value=0.5, max_value=1.0, allow_nan=False, allow_infinity=False),
     surge_factor=st.floats(min_value=0.8, max_value=1.25, allow_nan=False, allow_infinity=False),
@@ -55,7 +56,7 @@ def test_prop_milp_feasible_and_beats_or_equals_baseline(
         assert milp["total_cost"] <= base["total_cost"] + 1e-3
 
 
-@settings(max_examples=6, deadline=None)
+@settings(max_examples=ex(6), deadline=None)
 @given(
     w_low=st.floats(min_value=1300.0, max_value=1800.0, allow_nan=False, allow_infinity=False),
     delta=st.floats(min_value=100.0, max_value=600.0, allow_nan=False, allow_infinity=False),
@@ -73,7 +74,7 @@ def test_prop_warehouse_relaxation_monotonicity(w_low: float, delta: float) -> N
     assert res_high["total_cost"] <= res_low["total_cost"] * (1.0 + 5e-4) + 1e-2
 
 
-@settings(max_examples=10, deadline=None)
+@settings(max_examples=ex(10), deadline=None)
 @given(
     base_level=st.floats(min_value=20.0, max_value=120.0, allow_nan=False, allow_infinity=False),
     amp=st.floats(min_value=0.0, max_value=0.35, allow_nan=False, allow_infinity=False),
@@ -113,7 +114,7 @@ def test_prop_forecast_conformal_band_and_ss_monotonicity(
     assert fc_hi["safety_stocks"]["SKU-01"] >= fc_lo["safety_stocks"]["SKU-01"]
 
 
-@settings(max_examples=20, deadline=None)
+@settings(max_examples=ex(20), deadline=None)
 @given(
     vals=st.lists(st.floats(min_value=-1e4, max_value=1e4, allow_nan=False, allow_infinity=False), min_size=1, max_size=8),
     count=st.integers(min_value=0, max_value=100),
@@ -145,7 +146,7 @@ def test_prop_json_roundtrip_and_validator_robustness(vals: list[float], count: 
     assert ok_miss is False and isinstance(msg_miss, str) and len(msg_miss) > 0
 
 
-@settings(max_examples=15, deadline=None)
+@settings(max_examples=ex(15), deadline=None)
 @given(
     init_inv=st.floats(min_value=0.0, max_value=40.0, allow_nan=False, allow_infinity=False),
     init_bo=st.floats(min_value=0.0, max_value=40.0, allow_nan=False, allow_infinity=False),
@@ -214,7 +215,7 @@ def test_prop_initial_backorder_balance_and_kpi_invariants(
     assert ev["ccc_proxy_days"] == pytest.approx(ev["dio_days"] - ev["dpo_days"], abs=1e-6)
 
 
-@settings(max_examples=12, deadline=None)
+@settings(max_examples=ex(12), deadline=None)
 @given(
     joint_rep=st.booleans(),
     end_safety=st.booleans(),
@@ -288,7 +289,7 @@ def test_prop_policy_combinations_milp_baseline_and_schedule_parity(
             assert milp["total_cost"] <= base["total_cost"] + 1e-2
 
 
-@settings(max_examples=15, deadline=None)
+@settings(max_examples=ex(15), deadline=None)
 @given(
     joint_rep=st.booleans(),
     end_safety=st.booleans(),
@@ -342,7 +343,7 @@ def test_prop_apply_policy_and_w_max_override(
     assert _is_default_w_max(w_max) is (w_max is None or abs(w_max - float(sc["warehouse_capacity"])) <= 1e-9)
 
 
-@settings(max_examples=12, deadline=None)
+@settings(max_examples=ex(12), deadline=None)
 @given(
     bad_val=st.sampled_from(["abc", "-5", "NaN", "inf", ""]),
     use_date=st.booleans(),
@@ -360,7 +361,7 @@ def test_prop_dirty_csv_validation_never_crashes(bad_val: str, use_date: bool, d
     assert ok is False and isinstance(res, str) and len(res) > 0
 
 
-@settings(max_examples=15, deadline=None)
+@settings(max_examples=ex(15), deadline=None)
 @given(
     h_cost=st.floats(min_value=0.5, max_value=10.0, allow_nan=False, allow_infinity=False),
     b_mult=st.floats(min_value=0.5, max_value=3.0, allow_nan=False, allow_infinity=False),
@@ -380,7 +381,7 @@ def test_prop_validate_sc_data_rejects_inflation_and_overflow(h_cost: float, b_m
         assert ok is True
 
 
-@settings(max_examples=6, deadline=None)
+@settings(max_examples=ex(6), deadline=None)
 @given(qty=st.floats(min_value=1.0, max_value=50.0, allow_nan=False, allow_infinity=False))
 def test_prop_excel_export_formulas_valid(qty: float) -> None:
     sc = load_sc_data()
@@ -397,7 +398,7 @@ def test_prop_excel_export_formulas_valid(qty: float) -> None:
     assert ws_po.cell(row=3, column=10).value == "=SUM(J2:J2)"
 
 
-@settings(max_examples=10, deadline=None)
+@settings(max_examples=ex(10), deadline=None)
 @given(
     d0=st.floats(min_value=20.0, max_value=80.0, allow_nan=False, allow_infinity=False),
     d1=st.floats(min_value=20.0, max_value=80.0, allow_nan=False, allow_infinity=False),
@@ -445,7 +446,7 @@ def test_prop_big_m_allows_clearing_pre_arrival_backorder_with_late_in_transit(
     assert res["q"][0, 0, 0] >= d0_r + d1_r + 10.0 - 1e-4
 
 
-@settings(max_examples=10, deadline=None)
+@settings(max_examples=ex(10), deadline=None)
 @given(
     safety=st.floats(min_value=5.0, max_value=40.0, allow_nan=False, allow_infinity=False),
     demand_wk=st.floats(min_value=5.0, max_value=30.0, allow_nan=False, allow_infinity=False),
@@ -468,7 +469,7 @@ def test_prop_baseline_fractional_pack_size_with_integer_orders(
     assert np.all(np.abs(nonzero / 1.5 - np.round(nonzero / 1.5)) <= 1e-6)
 
 
-@settings(max_examples=10, deadline=None)
+@settings(max_examples=ex(10), deadline=None)
 @given(
     train_weeks=st.integers(min_value=14, max_value=22),
     holdout_spike=st.floats(min_value=500.0, max_value=5000.0, allow_nan=False, allow_infinity=False),
@@ -489,7 +490,7 @@ def test_prop_forecast_cv_no_holdout_leakage_short_train(
     assert np.isfinite(m_clean["Residual Std"]) and m_clean["Residual Std"] >= 0.0
 
 
-@settings(max_examples=12, deadline=None)
+@settings(max_examples=ex(12), deadline=None)
 @given(w_max=st.floats(min_value=500.0, max_value=3000.0, allow_nan=False, allow_infinity=False))
 def test_prop_cached_solve_pair_respects_custom_w_max(w_max: float) -> None:
     expected = abs(float(w_max) - 1800.0) <= 1e-9

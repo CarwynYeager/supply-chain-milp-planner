@@ -1,9 +1,8 @@
 import time
-from fractions import Fraction
 
 import numpy as np
 
-from src.model import evaluate_plan, extract_arrays, is_plan_feasible
+from src.model import _effective_order_steps, evaluate_plan, extract_arrays, is_plan_feasible
 
 
 def _run_greedy_baseline(data: dict, use_silver_meal: bool = False) -> dict:
@@ -27,6 +26,7 @@ def _run_greedy_baseline(data: dict, use_silver_meal: bool = False) -> dict:
     sup_ordered_week = np.zeros((S, T), dtype=bool)
     joint_rep = a["joint_replenishment"]
     enforce_peak = a["enforce_peak_receipt_cap"]
+    steps, _ = _effective_order_steps(a["pack_sizes"], a["integer_orders"])
 
     for t in range(T):
         for s_idx in sup_order:
@@ -60,15 +60,7 @@ def _run_greedy_baseline(data: dict, use_silver_meal: bool = False) -> dict:
                             break
 
                 desired = max(lot_qty, moq_val)
-                ps = float(a["pack_sizes"][i])
-                if ps > 0.0 and a["integer_orders"]:
-                    eff_step = float(Fraction(str(ps)).limit_denominator(10000).numerator)
-                elif ps > 0.0:
-                    eff_step = ps
-                elif a["integer_orders"]:
-                    eff_step = 1.0
-                else:
-                    eff_step = 0.0
+                eff_step = float(steps[i]) if (a["pack_sizes"][i] > 0.0 or a["integer_orders"]) else 0.0
                 if eff_step > 0.0:
                     desired = float(np.ceil(desired / eff_step - 1e-9) * eff_step)
                 if a["vols"][i] <= 1e-12:

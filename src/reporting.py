@@ -76,7 +76,16 @@ def _save_wb(wb) -> bytes:
     return buf.getvalue()
 
 
-def _append_formula_table(ws, headers: list[str], rows: list[dict], qty_col: str, unit_col: str, spend_col: str, qty_fmt: str = "#,##0.00", extra_sum_cols: tuple[str, ...] = ()) -> None:
+def _new_wb_sheet(title: str):
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = title
+    return wb, ws
+
+
+def _append_formula_table(ws, headers: list[str], rows: list[dict] | pd.DataFrame, qty_col: str, unit_col: str, spend_col: str, qty_fmt: str = "#,##0.00", extra_sum_cols: tuple[str, ...] = ()) -> None:
     from openpyxl.styles import Font
     from openpyxl.utils import get_column_letter
 
@@ -86,8 +95,13 @@ def _append_formula_table(ws, headers: list[str], rows: list[dict], qty_col: str
         q_i, u_i, s_i = headers.index(qty_col) + 1, headers.index(unit_col) + 1, headers.index(spend_col) + 1
         q_let, u_let, s_let = get_column_letter(q_i), get_column_letter(u_i), get_column_letter(s_i)
         extra_i = [headers.index(c) + 1 for c in extra_sum_cols if c in headers]
-    for row_idx, r in enumerate(rows, start=2):
-        row_vals = [r[h].item() if hasattr(r.get(h), "item") else r.get(h) for h in headers]
+    if isinstance(rows, pd.DataFrame):
+        n_rows = len(rows)
+        row_iter = ([v.item() if hasattr(v, "item") else v for v in vals] for vals in zip(*(rows[h].tolist() if h in rows.columns else [None] * n_rows for h in headers)))
+    else:
+        n_rows = len(rows)
+        row_iter = ([r[h].item() if hasattr(r.get(h), "item") else r.get(h) for h in headers] for r in rows)
+    for row_idx, row_vals in enumerate(row_iter, start=2):
         if has_formula:
             row_vals[s_i - 1] = f"={q_let}{row_idx}*{u_let}{row_idx}"
         ws.append(row_vals)
@@ -97,8 +111,8 @@ def _append_formula_table(ws, headers: list[str], rows: list[dict], qty_col: str
             ws.cell(row=row_idx, column=s_i).number_format = "#,##0.00"
             for ci in extra_i:
                 ws.cell(row=row_idx, column=ci).number_format = "#,##0.00"
-    if rows and has_formula:
-        tot_r = len(rows) + 2
+    if n_rows and has_formula:
+        tot_r = n_rows + 2
         tot_row = [None] * len(headers)
         tot_row[0] = "TOTAL"
         sum_cols = [(q_i, q_let, qty_fmt), (s_i, s_let, "#,##0.00"), *((ci, get_column_letter(ci), "#,##0.00") for ci in extra_i)]
@@ -114,15 +128,11 @@ def _append_formula_table(ws, headers: list[str], rows: list[dict], qty_col: str
 
 
 def _build_procurement_excel_bytes(sc_data: dict, base: dict, opt: dict, schedule_rows: list[dict], wh_inv_rows: list[dict]) -> bytes:
-    from openpyxl import Workbook
     from openpyxl.utils import get_column_letter
 
     curr = str(sc_data.get("currency_unit") or "USD")
     vol_u = str(sc_data.get("volume_unit") or "m3")
-    wb = Workbook()
-
-    ws_kpi = wb.active
-    ws_kpi.title = "Executive KPIs"
+    wb, ws_kpi = _new_wb_sheet("Executive KPIs")
     kpi_defs = [
         (f"Total Cost ({curr})", base["total_cost"], opt["total_cost"], 2),
         (f"Purchase Cost ({curr})", base["purchase_cost"], opt["purchase_cost"], 2),
@@ -186,11 +196,7 @@ def _build_procurement_excel_bytes(sc_data: dict, base: dict, opt: dict, schedul
 
 
 def _build_tab4_excel_bytes(summary_rows: list[dict], sku_po_df: pd.DataFrame) -> bytes:
-    from openpyxl import Workbook
-
-    wb = Workbook()
-    ws_sum = wb.active
-    ws_sum.title = "Forecast & Realized Summary"
+    wb, ws_sum = _new_wb_sheet("Forecast & Realized Summary")
     sum_headers = list(summary_rows[0].keys()) if summary_rows else ["Metric", "Value"]
     ws_sum.append(sum_headers)
     for r in summary_rows:
@@ -203,7 +209,7 @@ def _build_tab4_excel_bytes(summary_rows: list[dict], sku_po_df: pd.DataFrame) -
         "Est Unit Cost", "Cost Basis", "Est Purchase Spend", "MOQ / Pack Advisory",
     ]
     _append_formula_table(
-        wb.create_sheet("SKU-Level PO Schedule"), sku_headers, sku_po_df.to_dict("records"),
+        wb.create_sheet("SKU-Level PO Schedule"), sku_headers, sku_po_df,
         "Allocated Qty", "Est Unit Cost", "Est Purchase Spend", qty_fmt="#,##0",
     )
     return _save_wb(wb)

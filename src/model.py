@@ -1,9 +1,7 @@
 import copy
 import json
-import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
@@ -129,6 +127,25 @@ def extract_arrays(data: dict) -> dict:
     }
 
 
+def _effective_order_steps(pack_sizes: np.ndarray, integer_orders: bool) -> tuple[np.ndarray, np.ndarray]:
+    n = len(pack_sizes)
+    steps = np.ones(n, dtype=float)
+    is_int_ord = np.full(n, bool(integer_orders), dtype=bool)
+    for i in range(n):
+        ps = float(pack_sizes[i])
+        if ps > 0.0:
+            if not integer_orders or abs(ps - round(ps)) <= 1e-9:
+                steps[i] = ps
+                is_int_ord[i] = True
+            else:
+                frac = Fraction(ps).limit_denominator(10000)
+                eff_step = float(frac.numerator)
+                if eff_step > 0.0 and abs(eff_step / ps - round(eff_step / ps)) <= 1e-6:
+                    steps[i] = eff_step
+                    is_int_ord[i] = True
+    return steps, is_int_ord
+
+
 def _order_eps(q: np.ndarray, moq: np.ndarray | float = 0.0) -> float:
     q_arr = np.asarray(q, dtype=float)
     q_max = float(np.max(np.abs(q_arr))) if q_arr.size else 0.0
@@ -186,20 +203,23 @@ def evaluate_plan(data: dict, q: np.ndarray, arrays: dict | None = None) -> dict
     bc = float(np.sum(bo * a["b_pens"][:, None]))
     sc = float(np.sum(ss_short * (SAFETY_PENALTY_MULT * a["h_costs"])[:, None]))
     wh_u = (a["vols"] @ inv).tolist()
-    pre_demand_inv = np.empty((N, T), dtype=float)
-    for t in range(T):
-        pre_demand_inv[:, t] = (np.maximum(0.0, a["inits"]) if t == 0 else inv[:, t - 1]) + arrivals[:, t]
-    midweek_receipt_vol = (a["vols"] @ pre_demand_inv).tolist()
-    peak_midweek_receipt = float(max(midweek_receipt_vol)) if midweek_receipt_vol else 0.0
-    in_transit_weekly_val = []
-    for t in range(T):
-        qty_it = np.sum(a["in_transit"][:, t + 1 :], axis=1) if t + 1 < T else np.zeros(N, dtype=float)
+    if T > 0:
+        prev_inv = np.concatenate([np.maximum(0.0, a["inits"])[:, None], inv[:, :-1]], axis=1)
+        pre_demand_inv = prev_inv + arrivals
+        midweek_receipt_vol = (a["vols"] @ pre_demand_inv).tolist()
+        peak_midweek_receipt = float(max(midweek_receipt_vol))
+        in_transit_mat = np.sum(a["in_transit"], axis=1)[:, None] - np.cumsum(a["in_transit"], axis=1)
         for s_idx, lead in enumerate(a["leads"]):
-            for tau in range(t + 1):
-                if tau + lead > t:
-                    qty_it += q_eff[s_idx, :, tau]
-        in_transit_weekly_val.append(float(np.dot(a["base_costs"], qty_it)))
-    avg_in_transit_capital = float(np.mean(in_transit_weekly_val)) if T > 0 else 0.0
+            if lead > 0:
+                c_q = np.cumsum(q_eff[s_idx], axis=1)
+                in_transit_mat += c_q
+                if lead < T:
+                    in_transit_mat[:, lead:] -= c_q[:, : T - lead]
+        avg_in_transit_capital = float(np.mean(a["base_costs"] @ in_transit_mat))
+    else:
+        midweek_receipt_vol = []
+        peak_midweek_receipt = 0.0
+        avg_in_transit_capital = 0.0
     weekly_inv_val = a["base_costs"] @ inv
     avg_working_capital = float(np.mean(weekly_inv_val)) if T > 0 else 0.0
     tot_q_sku = np.sum(q_eff, axis=(0, 2))
@@ -235,19 +255,16 @@ def evaluate_plan(data: dict, q: np.ndarray, arrays: dict | None = None) -> dict
         sup_wk_fixed = (np.any(delta, axis=1) * a["k_costs"][:, None]) + np.sum(delta, axis=1) * a["line_costs"][:, None]
     else:
         sup_wk_fixed = np.sum(delta, axis=1) * a["k_costs"][:, None]
+    sup_wk_tot = sup_wk_purchase + sup_wk_fixed
     weekly_cash_outflow = np.zeros(T, dtype=float)
     post_horizon_payables = 0.0
+    t_idx_arr = np.arange(T)
     for s_idx in range(S):
         lag_wks = int(round(float(a["payment_terms"][s_idx]) / 7.0))
-        for t_idx in range(T):
-            amt = float(sup_wk_purchase[s_idx, t_idx] + sup_wk_fixed[s_idx, t_idx])
-            if amt <= 0.0:
-                continue
-            pay_t = t_idx + lag_wks
-            if 0 <= pay_t < T:
-                weekly_cash_outflow[pay_t] += amt
-            else:
-                post_horizon_payables += amt
+        pay_t = t_idx_arr + lag_wks
+        in_hor = (pay_t >= 0) & (pay_t < T)
+        np.add.at(weekly_cash_outflow, pay_t[in_hor], sup_wk_tot[s_idx, in_hor])
+        post_horizon_payables += float(np.sum(sup_wk_tot[s_idx, ~in_hor]))
     tot_d_val = float(np.sum(a["base_costs"][:, None] * a["demands"]))
     unmet_val = float(np.sum(a["base_costs"][:, None] * unmet))
     value_fill_rate = max(0.0, min(1.0, 1.0 - unmet_val / tot_d_val)) if tot_d_val > 0 else 1.0
@@ -298,20 +315,7 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
     S, N, T, w_max = a["S"], a["N"], a["T"], a["w_max"]
     n_q, n_inv = S * N * T, N * T
     joint_rep = a["joint_replenishment"]
-    steps = np.ones(N, dtype=float)
-    is_int_ord = np.full(N, bool(a["integer_orders"]), dtype=bool)
-    for i in range(N):
-        ps = float(a["pack_sizes"][i])
-        if ps > 0.0:
-            if not a["integer_orders"] or abs(ps - round(ps)) <= 1e-9:
-                steps[i] = ps
-                is_int_ord[i] = True
-            else:
-                frac = Fraction(ps).limit_denominator(10000)
-                eff_step = float(frac.numerator)
-                if eff_step > 0.0 and abs(eff_step / ps - round(eff_step / ps)) <= 1e-6:
-                    steps[i] = eff_step
-                    is_int_ord[i] = True
+    steps, is_int_ord = _effective_order_steps(a["pack_sizes"], a["integer_orders"])
     n_z = (S * T) if joint_rep else 0
     n_wover = T if allow_warehouse_slack else 0
     off_d, off_inv, off_bo, off_ss = n_q, 2 * n_q, 2 * n_q + n_inv, 2 * n_q + 2 * n_inv
@@ -406,19 +410,18 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
 
     vols = a["vols"].tolist()
     for t in range(T):
-        if allow_warehouse_slack:
-            add([off_inv + i * T + t for i in range(N)] + [off_wover + t], vols + [-1.0], -np.inf, w_max)
-        else:
-            add([off_inv + i * T + t for i in range(N)], vols, -np.inf, w_max)
+        cl_w = [off_inv + i * T + t for i in range(N)] + ([off_wover + t] if allow_warehouse_slack else [])
+        vl_w = vols + ([-1.0] if allow_warehouse_slack else [])
+        add(cl_w, vl_w, -np.inf, w_max)
     if a["enforce_peak_receipt_cap"]:
         for t in range(T):
             if t == 0:
                 fixed_vol = float(np.dot(a["vols"], np.maximum(0.0, a["inits"]) + a["in_transit"][:, 0]))
                 cl_0 = [(s * N + i) * T for s, lead in enumerate(a["leads"]) if lead == 0 for i in range(N)]
                 vl_0 = [vols[i] * float(steps[i]) for s, lead in enumerate(a["leads"]) if lead == 0 for i in range(N)]
-                if allow_warehouse_slack:
-                    add(cl_0 + [off_wover], vl_0 + [-1.0], -np.inf, w_max - fixed_vol)
-                elif cl_0:
+                if allow_warehouse_slack or cl_0:
+                    if allow_warehouse_slack:
+                        cl_0, vl_0 = cl_0 + [off_wover], vl_0 + [-1.0]
                     add(cl_0, vl_0, -np.inf, w_max - fixed_vol)
                 elif fixed_vol > w_max + 1e-6:
                     return _fail(-1, "Initial inventory plus week-1 in-transit receipts exceed warehouse_capacity.", time.perf_counter() - t0)
@@ -494,22 +497,16 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
 
 def diagnose_infeasibility(data: dict, mip_rel_gap: float = 1e-2, time_limit: float = 5.0) -> list[str]:
     checks: list[tuple[str, dict]] = []
-    if data.get("weekly_budget") is not None:
-        r = copy.deepcopy(data)
-        r["weekly_budget"] = None
-        checks.append(("weekly_budget", r))
-    if data.get("total_budget") is not None:
-        r = copy.deepcopy(data)
-        r["total_budget"] = None
-        checks.append(("total_budget", r))
-    if data.get("end_of_horizon_safety"):
-        r = copy.deepcopy(data)
-        r["end_of_horizon_safety"] = False
-        checks.append(("end_safety", r))
-    if data.get("enforce_peak_receipt_cap"):
-        r = copy.deepcopy(data)
-        r["enforce_peak_receipt_cap"] = False
-        checks.append(("peak_receipt", r))
+    for kind, key_name, off_val in (
+        ("weekly_budget", "weekly_budget", None),
+        ("total_budget", "total_budget", None),
+        ("end_safety", "end_of_horizon_safety", False),
+        ("peak_receipt", "enforce_peak_receipt_cap", False),
+    ):
+        if data.get(key_name):
+            r = copy.deepcopy(data)
+            r[key_name] = off_val
+            checks.append((kind, r))
     if any(sku.get("pack_size") is not None for sku in data.get("skus", [])):
         r = copy.deepcopy(data)
         for sku in r["skus"]:
@@ -524,8 +521,7 @@ def diagnose_infeasibility(data: dict, mip_rel_gap: float = 1e-2, time_limit: fl
         sup["weekly_capacity"] = [max(float(c), tot_req) * 10.0 for c in sup["weekly_capacity"]]
     checks.append(("supplier", r_sup))
 
-    with ThreadPoolExecutor(max_workers=min(len(checks), max(2, os.cpu_count() or 2))) as pool:
-        results = list(pool.map(lambda item: (item[0], solve_milp(item[1], mip_rel_gap=mip_rel_gap, time_limit=time_limit)), checks))
+    results = [(kind, solve_milp(rel_data, mip_rel_gap=mip_rel_gap, time_limit=time_limit)) for kind, rel_data in checks]
 
     bottlenecks: list[str] = []
     for kind, rel_res in results:

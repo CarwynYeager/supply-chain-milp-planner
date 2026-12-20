@@ -27,6 +27,7 @@ from src.stress_test import mutate_scenario, run_stress_suite
 
 CACHE_PATH = Path(__file__).resolve().parent / "data" / "precomputed_cache.json"
 PRESETS = {"Base Case": (1.0, 1.0, 1800.0, 1.0, 1.0), "Supply Disruption (-50% SUP-1, Wk 5-7)": (0.5, 1.0, 1800.0, 1.0, 1.0), "Peak Demand Surge (+25%, Wk 9-12)": (1.0, 1.25, 1800.0, 1.0, 1.0)}
+SCALED_DEMO_MSG = "Scaled Demo Mode active: cluster demand is scaled to the benchmark warehouse capacity. Quantities and benchmark costs are for demonstration only — upload a matching network JSON and disable scaling before exporting production POs."
 
 
 def _solve_pair(base_data: dict, sup1_cap: float, peak_surge: float, w_max: float, safety_mult: float, fixed_mult: float, mip_gap: float, joint_rep: bool = False, end_safety: bool = False, pack_size: float | None = 0.0, weekly_budget: float = 0.0, peak_receipt_cap: bool = False, integer_orders: bool = False, total_budget: float = 0.0, time_limit: float = 60.0) -> dict:
@@ -258,6 +259,38 @@ def _to_csv_bytes(df_or_rows) -> bytes:
     return df.to_csv(index=False).encode("utf-8-sig")
 
 
+@st.cache_data(show_spinner=False, max_entries=8, ttl=1800)
+def _cached_procurement_excel_bytes(sc_data: dict, base: dict, opt: dict, schedule_rows: list[dict], wh_inv_rows: list[dict]) -> bytes:
+    return _build_procurement_excel_bytes(sc_data, base, opt, schedule_rows, wh_inv_rows)
+
+
+@st.cache_data(show_spinner=False, max_entries=8, ttl=1800)
+def _cached_tab4_excel_bytes(summary_rows: list[dict], sku_po_df: pd.DataFrame) -> bytes:
+    return _build_tab4_excel_bytes(summary_rows, sku_po_df)
+
+
+def _render_econ_warnings(data: dict) -> None:
+    for econ_w in audit_economic_parameters(data):
+        if "Economic parameter alert" in econ_w:
+            st.warning(econ_w)
+
+
+def _render_solver_error(title: str, res: dict) -> None:
+    st.error(f"{title}: {res.get('message', 'Unknown error')}")
+    if res.get("blocked_reason") == "scale_mismatch":
+        st.info("Upload a Supply Chain JSON matching your enterprise demand/capacity scale, or re-enable 'Scale cluster demand to warehouse capacity'.")
+    elif res.get("failed_data") is not None:
+        st.warning("Likely binding bottleneck(s): " + "; ".join(diagnose_infeasibility(res["failed_data"])))
+
+
+def _budget_input(check_label: str, num_label: str, key_prefix: str, init_val, default_val: float, min_floor: float, max_ceil: float, step: float, data_key_suffix: str) -> float:
+    enabled = st.checkbox(check_label, value=init_val is not None, key=f"{key_prefix}_on_{data_key_suffix}")
+    init_num = float(init_val) if init_val is not None else default_val
+    b_min = min(min_floor, init_num) if init_val is not None and init_num > 0 else min_floor
+    b_max = max(max_ceil, init_num)
+    return float(st.number_input(num_label, min_value=b_min, max_value=b_max, value=max(b_min, init_num), step=step, key=f"{key_prefix}_val_{data_key_suffix}")) if enabled else 0.0
+
+
 def main() -> None:
     st.set_page_config(page_title="Supply Chain MILP Planner", layout="wide")
 
@@ -317,23 +350,14 @@ def main() -> None:
                 st.caption("Case-Pack: Using Per-SKU JSON Pack Size.")
             else:
                 pack_size_val = 0.0
-            init_wb = active_base_data.get("weekly_budget")
-            use_weekly_budget = st.checkbox("Enforce Weekly Spend Budget Cap", value=init_wb is not None, key=f"pol_wb_on_{data_key_suffix}")
-            init_wb_val = float(init_wb) if init_wb is not None else 15000.0
-            wb_min = min(1000.0, init_wb_val) if init_wb is not None and init_wb_val > 0 else 1000.0
-            wb_max = max(500000.0, init_wb_val)
-            weekly_budget_val = float(st.number_input(f"Weekly Budget Cap ({curr})", min_value=wb_min, max_value=wb_max, value=max(wb_min, init_wb_val), step=1000.0, key=f"pol_wb_val_{data_key_suffix}")) if use_weekly_budget else 0.0
-            init_tb = active_base_data.get("total_budget")
-            use_total_budget = st.checkbox("Enforce Total Horizon Spend Budget Cap", value=init_tb is not None, key=f"pol_tb_on_{data_key_suffix}")
-            init_tb_val = float(init_tb) if init_tb is not None else 100000.0
-            tb_min = min(5000.0, init_tb_val) if init_tb is not None and init_tb_val > 0 else 5000.0
-            tb_max = max(2000000.0, init_tb_val)
-            total_budget_val = float(st.number_input(f"Total Budget Cap ({curr})", min_value=tb_min, max_value=tb_max, value=max(tb_min, init_tb_val), step=5000.0, key=f"pol_tb_val_{data_key_suffix}")) if use_total_budget else 0.0
+            weekly_budget_val = _budget_input("Enforce Weekly Spend Budget Cap", f"Weekly Budget Cap ({curr})", "pol_wb", active_base_data.get("weekly_budget"), 15000.0, 1000.0, 500000.0, 1000.0, data_key_suffix)
+            total_budget_val = _budget_input("Enforce Total Horizon Spend Budget Cap", f"Total Budget Cap ({curr})", "pol_tb", active_base_data.get("total_budget"), 100000.0, 5000.0, 2000000.0, 5000.0, data_key_suffix)
 
     st.caption(f"{int(active_base_data['horizon'])}-Week, {len(active_base_data['skus'])}-SKU, {len(active_base_data['suppliers'])}-Supplier Procurement & Inventory Optimization (HiGHS MILP vs. Order-up-to Safety Stock Heuristic)")
 
+    pol_kw = dict(joint_rep=use_joint_rep, end_safety=use_end_safety, pack_size=pack_size_val, weekly_budget=weekly_budget_val, peak_receipt_cap=use_peak_receipt_cap, integer_orders=use_integer_orders, total_budget=total_budget_val)
     with st.spinner("Solving MILP and Heuristic Baseline..."):
-        result = cached_solve_pair(preset, sup1_cap_factor, peak_surge_factor, w_max, safety_mult, fixed_cost_mult, mip_rel_gap, json_bytes, joint_rep=use_joint_rep, end_safety=use_end_safety, pack_size=pack_size_val, weekly_budget=weekly_budget_val, peak_receipt_cap=use_peak_receipt_cap, integer_orders=use_integer_orders, total_budget=total_budget_val)
+        result = cached_solve_pair(preset, sup1_cap_factor, peak_surge_factor, w_max, safety_mult, fixed_cost_mult, mip_rel_gap, json_bytes, **pol_kw)
     data, base, opt = result["data"], result["baseline"], result["milp"]
     milp_ok = bool(opt.get("success"))
     if not milp_ok:
@@ -362,9 +386,7 @@ def main() -> None:
         low_fr_warn = get_low_fill_rate_warning(float(opt["fill_rate"]), use_end_safety)
         if low_fr_warn:
             st.warning(low_fr_warn)
-        for econ_w in audit_economic_parameters(data):
-            if "Economic parameter alert" in econ_w:
-                st.warning(econ_w)
+        _render_econ_warnings(data)
         if not base.get("success", True):
             violated_base = [k for k in ("warehouse_ok", "peak_receipt_ok", "supplier_cap_ok", "moq_ok", "end_inv_ok", "budget_ok", "pack_ok") if not base.get(k, True)]
             st.warning(f"Heuristic Baseline violated active policy constraints ({', '.join(violated_base)}). Banner and Tab 1 cost comparisons vs. Baseline are shown for reference only.")
@@ -528,7 +550,7 @@ def main() -> None:
             with exp_c2:
                 st.download_button("Export Weekly Warehouse & Inventory (CSV)", data=_to_csv_bytes(wh_inv_rows), file_name="milp_warehouse_inventory.csv", mime="text/csv")
             with exp_c3:
-                st.download_button("Export Procurement Plan (.xlsx)", data=_build_procurement_excel_bytes(data, base, opt, schedule_rows, wh_inv_rows), file_name="milp_procurement_plan.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
+                st.download_button("Export Procurement Plan (.xlsx)", data=_cached_procurement_excel_bytes(data, base, opt, schedule_rows, wh_inv_rows), file_name="milp_procurement_plan.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
 
     with tab3:
         st.markdown("Run the full Phase 4 resilience & sensitivity suite on the active base dataset & policy settings (Supply Disruption, Peak Demand Surge, Safety Stock Trade-Off Curve, and Fixed Order Cost Monotonicity).")
@@ -536,7 +558,7 @@ def main() -> None:
             st.session_state["stress_suite_ready"] = True
         if st.session_state.get("stress_suite_ready", False):
             with st.spinner("Running full stress-test and trade-off suite..."):
-                suite = cached_stress_suite(json_bytes, mip_gap=0.001, joint_rep=use_joint_rep, end_safety=use_end_safety, pack_size=pack_size_val, weekly_budget=weekly_budget_val, peak_receipt_cap=use_peak_receipt_cap, integer_orders=use_integer_orders, w_max=w_max, total_budget=total_budget_val)
+                suite = cached_stress_suite(json_bytes, mip_gap=0.001, w_max=w_max, **pol_kw)
             st.caption("Stress-Test suite runs at 0.1% MIP gap (1e-3) for responsive scenario comparison, matching README benchmarks.")
             dis, surge, t_df, mono = suite["disruption"], suite["surge"], pd.DataFrame(suite["tradeoff"]), suite["monotonicity"]
             st.subheader("1. Disruption & Demand Surge Resilience")
@@ -617,13 +639,9 @@ def main() -> None:
         if st.session_state.get("pto_ready", False) and csv_valid:
             if planning_mode == "Backtest Evaluation (Holdout)":
                 with st.spinner("Running 3-layer ML + MILP backtest pipeline..."):
-                    pto_res = cached_pto_pipeline(service_level=float(service_alpha), mip_rel_gap=float(tab4_gap), scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, csv_bytes=csv_bytes, json_bytes=json_bytes, joint_rep=use_joint_rep, end_safety=use_end_safety, pack_size=pack_size_val, weekly_budget=weekly_budget_val, peak_receipt_cap=use_peak_receipt_cap, integer_orders=use_integer_orders, w_max=w_max, total_budget=total_budget_val, auto_clean_csv=auto_clean_csv, enforce_sku_lot_rules=enforce_sku_lot_rules)
+                    pto_res = cached_pto_pipeline(service_level=float(service_alpha), mip_rel_gap=float(tab4_gap), scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, csv_bytes=csv_bytes, json_bytes=json_bytes, w_max=w_max, auto_clean_csv=auto_clean_csv, enforce_sku_lot_rules=enforce_sku_lot_rules, **pol_kw)
                 if not pto_res.get("success", True):
-                    st.error(f"Predict-then-Optimize solver error: {pto_res.get('message', 'Unknown error')}")
-                    if pto_res.get("blocked_reason") == "scale_mismatch":
-                        st.info("Upload a Supply Chain JSON matching your enterprise demand/capacity scale, or re-enable 'Scale cluster demand to warehouse capacity'.")
-                    elif pto_res.get("failed_data") is not None:
-                        st.warning("Likely binding bottleneck(s): " + "; ".join(diagnose_infeasibility(pto_res["failed_data"])))
+                    _render_solver_error("Predict-then-Optimize solver error", pto_res)
                 else:
                     for sw in pto_res.get("scale_warnings", []):
                         st.warning(sw)
@@ -677,7 +695,7 @@ def main() -> None:
                     if "disaggregated_orders_df" in pto_res:
                         st.subheader("Actionable SKU-Level PO Schedule (Rolling-Horizon)")
                         if pto_res.get("order_mode") == "scaled_demo":
-                            st.warning("Scaled Demo Mode active: cluster demand is scaled to the benchmark warehouse capacity. Quantities and benchmark costs are for demonstration only — upload a matching network JSON and disable scaling before exporting production POs.")
+                            st.warning(SCALED_DEMO_MSG)
                         dis_df = pto_res["disaggregated_orders_df"]
                         if "MOQ / Pack Advisory" in dis_df.columns:
                             flagged = int((dis_df["MOQ / Pack Advisory"] != "OK").sum())
@@ -691,17 +709,13 @@ def main() -> None:
                         with bt_d1:
                             st.download_button("Export Disaggregated SKU PO Schedule (CSV)", data=_to_csv_bytes(pto_res["disaggregated_orders_df"]), file_name="disaggregated_sku_po_schedule_backtest.csv", mime="text/csv")
                         with bt_d2:
-                            st.download_button("Export SKU-Level PO Plan (.xlsx)", data=_build_tab4_excel_bytes(strat_summary_rows, pto_res["disaggregated_orders_df"]), file_name="tab4_backtest_sku_po_plan.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                            st.download_button("Export SKU-Level PO Plan (.xlsx)", data=_cached_tab4_excel_bytes(strat_summary_rows, pto_res["disaggregated_orders_df"]), file_name="tab4_backtest_sku_po_plan.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
                     _render_tab4_tech_details(seg, fc, c_sym, f"**SKU Segmentation (PCA 2D Explained Variance: {seg['pca_explained_variance'] * 100:.2f}%)**", "sku_cluster_assignments.csv", "cluster_forecast_metrics.csv", "Export SKU Cluster Assignments (CSV)", "Export Forecast Metrics (CSV)", "**Per-SKU Forecast Bias & Realized Penalty Breakdown**", pto_res.get("sku_breakdown_df"))
             else:
                 with st.spinner("Running Live Future Forecast & Procurement Plan..."):
-                    live_res = cached_live_plan(service_level=float(service_alpha), mip_rel_gap=float(tab4_gap), scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, csv_bytes=csv_bytes, json_bytes=json_bytes, joint_rep=use_joint_rep, end_safety=use_end_safety, pack_size=pack_size_val, weekly_budget=weekly_budget_val, peak_receipt_cap=use_peak_receipt_cap, integer_orders=use_integer_orders, w_max=w_max, total_budget=total_budget_val, auto_clean_csv=auto_clean_csv, warehouse_buffer_pct=float(live_wh_buf_pct) / 100.0, enforce_sku_lot_rules=enforce_sku_lot_rules)
+                    live_res = cached_live_plan(service_level=float(service_alpha), mip_rel_gap=float(tab4_gap), scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, csv_bytes=csv_bytes, json_bytes=json_bytes, w_max=w_max, auto_clean_csv=auto_clean_csv, warehouse_buffer_pct=float(live_wh_buf_pct) / 100.0, enforce_sku_lot_rules=enforce_sku_lot_rules, **pol_kw)
                 if not live_res.get("success", True):
-                    st.error(f"Live Planning solver error: {live_res.get('message', 'Unknown error')}")
-                    if live_res.get("blocked_reason") == "scale_mismatch":
-                        st.info("Upload a Supply Chain JSON matching your enterprise demand/capacity scale, or re-enable 'Scale cluster demand to warehouse capacity'.")
-                    elif live_res.get("failed_data") is not None:
-                        st.warning("Likely binding bottleneck(s): " + "; ".join(diagnose_infeasibility(live_res["failed_data"])))
+                    _render_solver_error("Live Planning solver error", live_res)
                 else:
                     for lw in live_res.get("warnings", []):
                         st.info(f"Live Forecast Notice: {lw}")
@@ -720,11 +734,9 @@ def main() -> None:
                     low_live_fr_warn = get_low_fill_rate_warning(float(live_plan["fill_rate"]), use_end_safety, context="Live MILP")
                     if low_live_fr_warn:
                         st.warning(low_live_fr_warn)
-                    for econ_w in audit_economic_parameters(live_data):
-                        if "Economic parameter alert" in econ_w:
-                            st.warning(econ_w)
+                    _render_econ_warnings(live_data)
                     if live_res.get("order_mode") == "scaled_demo":
-                        st.warning("Scaled Demo Mode active: cluster demand is scaled to the benchmark warehouse capacity. Quantities and benchmark costs are for demonstration only — upload a matching network JSON and disable scaling before exporting production POs.")
+                        st.warning(SCALED_DEMO_MSG)
                     live_sched = _build_schedule_rows(live_plan, live_data, start_week=f_start)
                     dis_lv_df = live_res["disaggregated_orders_df"]
                     wk1_df = live_res.get("wk1_action_df")
@@ -748,7 +760,7 @@ def main() -> None:
                         st.download_button("Export Live SKU-Level PO Schedule (CSV)", data=_to_csv_bytes(live_res["disaggregated_orders_df"]), file_name="live_sku_po_schedule.csv", mime="text/csv")
                     with ld3:
                         live_summary = [{"Metric": "Planned MILP Total Cost", "Value": round(live_plan["total_cost"], 2)}, {"Metric": "Planned Orders", "Value": int(live_plan["total_orders"])}, {"Metric": f"Planned Peak Warehouse ({vol_u})", "Value": round(live_plan["peak_warehouse"], 2)}, {"Metric": "Expected On-Time Fill Rate (FIFO, %)", "Value": round(live_plan["fill_rate"] * 100.0, 2)}]
-                        st.download_button("Export Live SKU PO Plan (.xlsx)", data=_build_tab4_excel_bytes(live_summary, live_res["disaggregated_orders_df"]), file_name="tab4_live_sku_po_plan.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                        st.download_button("Export Live SKU PO Plan (.xlsx)", data=_cached_tab4_excel_bytes(live_summary, live_res["disaggregated_orders_df"]), file_name="tab4_live_sku_po_plan.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
                     _render_tab4_tech_details(seg, fc, c_sym, f"**Full-History SKU Segmentation ({live_res['train_weeks']} Weeks, PCA 2D Var: {seg['pca_explained_variance'] * 100:.2f}%)**", "live_sku_clusters.csv", "live_forecast_metrics.csv", "Export Live SKU Clusters (CSV)", "Export Live Forecast Metrics (CSV)", "**Cluster-Level Procurement Schedule**", live_sched)
 
 if __name__ == "__main__":

@@ -1,4 +1,12 @@
+import os
+
 import pytest
+from hypothesis import settings
+
+settings.register_profile("default", deadline=None)
+settings.register_profile("dev", deadline=None)
+if os.environ.get("HYPOTHESIS_PROFILE"):
+    settings.load_profile(os.environ["HYPOTHESIS_PROFILE"])
 
 from src.model import load_sc_data
 from src.predict_optimize import HISTORY_PATH, SYNTHETIC_HISTORY_PATH, load_retail_history, run_live_plan, run_predict_then_optimize

@@ -1,16 +1,7 @@
 import copy
-import os
-from concurrent.futures import ThreadPoolExecutor
 
 from src.baseline import solve_heuristic_baseline
 from src.model import load_sc_data, solve_milp
-
-
-def _pool_map(fn, items: list) -> list:
-    if len(items) <= 1:
-        return [fn(x) for x in items]
-    with ThreadPoolExecutor(max_workers=min(len(items), max(2, os.cpu_count() or 2))) as pool:
-        return list(pool.map(fn, items))
 
 
 def mutate_scenario(data: dict, disruption_factor: float = 1.0, supplier_id: str | None = "SUP-1", start_week: int = 4, num_weeks: int = 3, surge_factor: float = 1.0, peak_weeks: tuple[int, ...] = (8, 9, 10, 11), w_max: float | None = None, safety_mult: float = 1.0, fixed_cost_mult: float = 1.0, joint_replenishment: bool | None = None, end_of_horizon_safety: bool | None = None, weekly_budget: float | None = None, total_budget: float | None = None, pack_size_override: float | None = None, enforce_peak_receipt_cap: bool | None = None, integer_orders: bool | None = None) -> dict:
@@ -72,7 +63,7 @@ def _tradeoff_row(mult: float, res: dict) -> dict:
 
 def run_service_cost_tradeoff(data: dict, multipliers: list[float] | None = None, mip_rel_gap: float = 1e-3) -> list[dict]:
     mults = [0.5, 1.0, 1.5, 2.0] if multipliers is None else multipliers
-    results = _pool_map(lambda m: solve_milp(mutate_scenario(data, safety_mult=m), mip_rel_gap=mip_rel_gap), mults)
+    results = [solve_milp(mutate_scenario(data, safety_mult=m), mip_rel_gap=mip_rel_gap) for m in mults]
     return [_tradeoff_row(m, r) for m, r in zip(mults, results)]
 
 
@@ -85,7 +76,7 @@ def _mono_result(by_scale: dict[float, dict], scales: list[float], scale_low: fl
 
 def run_fixed_cost_monotonicity(data: dict, scale_low: float = 0.5, scale_high: float = 2.0, mip_rel_gap: float = 1e-3) -> dict:
     scales = sorted({float(scale_low), 1.0, float(scale_high)})
-    results = _pool_map(lambda s: solve_milp(mutate_scenario(data, fixed_cost_mult=s), mip_rel_gap=mip_rel_gap), scales)
+    results = [solve_milp(mutate_scenario(data, fixed_cost_mult=s), mip_rel_gap=mip_rel_gap) for s in scales]
     return _mono_result(dict(zip(scales, results)), scales, scale_low, scale_high)
 
 
@@ -97,7 +88,7 @@ def run_stress_suite(data: dict, mip_rel_gap: float = 1e-3, primary_supplier: st
         *[lambda m=m: solve_milp(mutate_scenario(data, safety_mult=m), mip_rel_gap=mip_rel_gap) for m in mults],
         *[lambda s=s: solve_milp(mutate_scenario(data, fixed_cost_mult=s), mip_rel_gap=mip_rel_gap) for s in scales if s != 1.0],
     ]
-    res = _pool_map(lambda fn: fn(), tasks)
+    res = [fn() for fn in tasks]
     dis, sur = res[0], res[1]
     tr_map = dict(zip(mults, res[2 : 2 + len(mults)]))
     extra_scales = [s for s in scales if s != 1.0]

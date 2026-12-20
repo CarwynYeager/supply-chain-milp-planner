@@ -141,8 +141,8 @@ def _supplier_tier(lead_time: int) -> str:
     return "Local Express"
 
 
-def _build_po_rows(scenario_id: str, plan: dict, act_data: dict, start_week: int, week_ids: list[int] | None = None) -> list[tuple]:
-    a = extract_arrays(act_data)
+def _build_po_rows(scenario_id: str, plan: dict, act_data: dict, start_week: int, week_ids: list[int] | None = None, arrays: dict | None = None) -> list[tuple]:
+    a = extract_arrays(act_data) if arrays is None else arrays
     S, N, T = a["S"], a["N"], a["T"]
     q, delta = plan["q"], plan["delta"]
     joint_rep = a["joint_replenishment"]
@@ -181,16 +181,15 @@ def _build_po_rows(scenario_id: str, plan: dict, act_data: dict, start_week: int
     return rows
 
 
-def _build_inventory_rows(scenario_id: str, plan: dict, act_data: dict, start_week: int, week_ids: list[int] | None = None) -> list[tuple]:
-    a = extract_arrays(act_data)
+def _build_inventory_rows(scenario_id: str, plan: dict, act_data: dict, start_week: int, week_ids: list[int] | None = None, arrays: dict | None = None) -> list[tuple]:
+    a = extract_arrays(act_data) if arrays is None else arrays
     N, T = a["N"], a["T"]
     inv, bo = plan["inventory"], plan["backorder"]
     q_eff = plan["q"]
     arrivals = a["in_transit"].copy()
     for s_idx, lead in enumerate(a["leads"]):
-        for t in range(T):
-            if t + lead < T:
-                arrivals[:, t + lead] += q_eff[s_idx, :, t]
+        if lead < T:
+            arrivals[:, lead:] += q_eff[s_idx, :, : T - lead]
     prev_bo_mat = np.concatenate([a["init_bo"][:, None], bo[:, :-1]], axis=1)
     shipped = np.maximum(a["demands"] + prev_bo_mat - bo, 0.0)
     rows: list[tuple] = []
@@ -358,11 +357,12 @@ def build_star_schema(
         ("SCEN_RH", res["rolling_pto_on_actual"]),
         ("SCEN_ORA", res["oracle_on_actual"]),
     ]
+    a_act = extract_arrays(act_data)
     fact_po_rows: list[tuple] = []
     fact_inv_rows: list[tuple] = []
     for scen_id, plan in scen_plans:
-        fact_po_rows.extend(_build_po_rows(scen_id, plan, act_data, start_week, week_ids=week_ids))
-        fact_inv_rows.extend(_build_inventory_rows(scen_id, plan, act_data, start_week, week_ids=week_ids))
+        fact_po_rows.extend(_build_po_rows(scen_id, plan, act_data, start_week, week_ids=week_ids, arrays=a_act))
+        fact_inv_rows.extend(_build_inventory_rows(scen_id, plan, act_data, start_week, week_ids=week_ids, arrays=a_act))
 
     db_str = str(db_path)
     if db_str != ":memory:":
