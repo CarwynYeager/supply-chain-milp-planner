@@ -218,7 +218,7 @@ def test_backward_compatible_test_dataset_accuracy() -> None:
     assert res["success"] is True
     assert res["pto_feasible"] is True
     assert res["pto_on_actual"]["total_cost"] < res["baseline_on_actual"]["total_cost"]
-    assert res["forecasting"]["metrics_df"]["Test WAPE (%)"].mean() < 10.0
+    assert res["forecasting"]["metrics_df"]["Test WAPE (%)"].mean() < 12.0
 
 
 def test_rolling_horizon_cost_aware_pto_and_sku_breakdown(pto_synthetic) -> None:
@@ -761,3 +761,197 @@ def test_solve_milp_pack_size_6_tight_reformulation_feasible() -> None:
     res = solve_milp(sc, mip_rel_gap=0.015, time_limit=10.0, use_cache=False)
     assert res["success"] is True
     assert res["pack_ok"] is True
+
+
+def test_strict_future_exog_masks_holdout_promo_and_cv_selection() -> None:
+    history = load_retail_history()
+    perturbed = history.copy()
+    mask_ho = perturbed["week"] > 92
+    perturbed.loc[mask_ho, "is_promo"] = 1 - perturbed.loc[mask_ho, "is_promo"]
+    perturbed.loc[mask_ho, "unit_price"] *= 1.5
+
+    seg_a = segment_skus(history, train_weeks=92, scale_to_base=True, strict_future_exog=True)
+    seg_b = segment_skus(perturbed, train_weeks=92, scale_to_base=True, strict_future_exog=True)
+    for cid in seg_a["exog_mask_col_idx"]:
+        assert 0 in seg_a["exog_mask_col_idx"][cid]
+        assert 1 not in seg_a["exog_mask_col_idx"][cid]
+
+    fc_a = forecast_cluster_demands(
+        seg_a["cluster_series"],
+        train_weeks=92,
+        horizon=12,
+        service_level=0.95,
+        cluster_exog=seg_a["cluster_exog"],
+        strict_future_exog=True,
+        price_col_idx=seg_a["exog_price_col_idx"],
+        exog_mask_col_idx=seg_a["exog_mask_col_idx"],
+    )
+    fc_b = forecast_cluster_demands(
+        seg_b["cluster_series"],
+        train_weeks=92,
+        horizon=12,
+        service_level=0.95,
+        cluster_exog=seg_b["cluster_exog"],
+        strict_future_exog=True,
+        price_col_idx=seg_b["exog_price_col_idx"],
+        exog_mask_col_idx=seg_b["exog_mask_col_idx"],
+    )
+
+    for cid in fc_a["forecasts"]:
+        assert np.allclose(fc_a["forecasts"][cid], fc_b["forecasts"][cid], atol=1e-9)
+    assert fc_a["selected_models"] == fc_b["selected_models"]
+    assert np.allclose(
+        fc_a["metrics_df"]["CV WAPE (%)"].to_numpy(),
+        fc_b["metrics_df"]["CV WAPE (%)"].to_numpy(),
+        atol=1e-9,
+    )
+
+
+def test_rolling_horizon_masks_future_promo_but_uses_past_holdout_promo() -> None:
+    from src.predict_optimize import _prepare_rh_subproblem
+
+    sc = load_sc_data()
+    history = load_retail_history()
+    seg = segment_skus(history, train_weeks=92, base_data=sc, scale_to_base=True, strict_future_exog=True)
+    fc = forecast_cluster_demands(
+        seg["cluster_series"],
+        train_weeks=92,
+        horizon=12,
+        service_level=0.95,
+        cluster_exog=seg["cluster_exog"],
+        strict_future_exog=True,
+        price_col_idx=seg["exog_price_col_idx"],
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+    )
+
+    fc_ex = copy.deepcopy(fc)
+    target_cid = next((cid for cid, sp in fc_ex["model_specs"].items() if sp.get("use_exog")), "SKU-02")
+    fc_ex["model_specs"][target_cid]["use_exog"] = True
+
+    t_step = 4
+    act_data = copy.deepcopy(sc)
+    net_inv = np.zeros(len(act_data["skus"]), dtype=float)
+    arrivals = np.zeros((len(act_data["skus"]), int(act_data["horizon"])), dtype=float)
+
+    _, raw_base = _prepare_rh_subproblem(
+        act_data,
+        t_step,
+        net_inv,
+        arrivals,
+        seg["cluster_series"],
+        seg["cluster_exog"],
+        fc_ex,
+        train_weeks=92,
+        strict_future_exog=True,
+        price_col_idx=seg["exog_price_col_idx"],
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+    )
+
+    exog_fut = copy.deepcopy(seg["cluster_exog"])
+    for cid in exog_fut:
+        exog_fut[cid][92 + t_step :, 0] = 1.0 - exog_fut[cid][92 + t_step :, 0]
+    _, raw_fut = _prepare_rh_subproblem(
+        act_data,
+        t_step,
+        net_inv,
+        arrivals,
+        seg["cluster_series"],
+        exog_fut,
+        fc_ex,
+        train_weeks=92,
+        strict_future_exog=True,
+        price_col_idx=seg["exog_price_col_idx"],
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+    )
+    for idx in range(len(act_data["skus"])):
+        assert np.allclose(raw_base[idx], raw_fut[idx], atol=1e-9)
+
+    exog_past = copy.deepcopy(seg["cluster_exog"])
+    exog_past[target_cid][92 : 92 + t_step, 0] = 1.0 - exog_past[target_cid][92 : 92 + t_step, 0]
+    _, raw_past = _prepare_rh_subproblem(
+        act_data,
+        t_step,
+        net_inv,
+        arrivals,
+        seg["cluster_series"],
+        exog_past,
+        fc_ex,
+        train_weeks=92,
+        strict_future_exog=True,
+        price_col_idx=seg["exog_price_col_idx"],
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+    )
+    target_idx = next(i for i, sku in enumerate(act_data["skus"]) if sku["id"] == target_cid)
+    assert not np.allclose(raw_base[target_idx], raw_past[target_idx], atol=1e-6)
+
+
+def test_unmasked_future_promo_negative_control_and_holiday_not_masked() -> None:
+    from src.predict_optimize import _fit_forecast_candidate
+
+    history = load_retail_history()
+    flipped_promo = history.copy()
+    mask_ho = flipped_promo["week"] > 92
+    flipped_promo.loc[mask_ho, "is_promo"] = 1 - flipped_promo.loc[mask_ho, "is_promo"]
+
+    seg_a = segment_skus(history, train_weeks=92, scale_to_base=True, strict_future_exog=False)
+    seg_b = segment_skus(flipped_promo, train_weeks=92, scale_to_base=True, strict_future_exog=False)
+    fc_a = forecast_cluster_demands(
+        seg_a["cluster_series"],
+        train_weeks=92,
+        horizon=12,
+        service_level=0.95,
+        cluster_exog=seg_a["cluster_exog"],
+        strict_future_exog=False,
+        price_col_idx=seg_a["exog_price_col_idx"],
+        exog_mask_col_idx=seg_a["exog_mask_col_idx"],
+    )
+    fc_b = forecast_cluster_demands(
+        seg_b["cluster_series"],
+        train_weeks=92,
+        horizon=12,
+        service_level=0.95,
+        cluster_exog=seg_b["cluster_exog"],
+        strict_future_exog=False,
+        price_col_idx=seg_b["exog_price_col_idx"],
+        exog_mask_col_idx=seg_b["exog_mask_col_idx"],
+    )
+    assert any(not np.allclose(fc_a["forecasts"][cid], fc_b["forecasts"][cid], atol=1e-6) for cid in fc_a["forecasts"])
+
+    flipped_hol = history.copy()
+    flipped_hol.loc[flipped_hol["week"] > 92, "is_holiday"] = 1 - flipped_hol.loc[flipped_hol["week"] > 92, "is_holiday"]
+    seg_s1 = segment_skus(history, train_weeks=92, scale_to_base=True, strict_future_exog=True)
+    seg_s2 = segment_skus(flipped_hol, train_weeks=92, scale_to_base=True, strict_future_exog=True)
+    cid_ex = next((cid for cid, sp in fc_a["model_specs"].items() if sp.get("use_exog")), "SKU-02")
+    spec_ex = dict(fc_a["model_specs"][cid_ex])
+    spec_ex["use_exog"] = True
+    p1 = _fit_forecast_candidate(
+        seg_s1["cluster_series"][cid_ex],
+        92,
+        12,
+        spec_ex,
+        exog=seg_s1["cluster_exog"][cid_ex],
+        mask_future_exog_cols=seg_s1["exog_mask_col_idx"][cid_ex],
+    )
+    p2 = _fit_forecast_candidate(
+        seg_s2["cluster_series"][cid_ex],
+        92,
+        12,
+        spec_ex,
+        exog=seg_s2["cluster_exog"][cid_ex],
+        mask_future_exog_cols=seg_s2["exog_mask_col_idx"][cid_ex],
+    )
+    assert not np.allclose(p1, p2, atol=1e-6)
+
+
+def test_legacy_price_col_idx_only_fallback_emits_warning() -> None:
+    history = load_retail_history()
+    seg = segment_skus(history, train_weeks=92, scale_to_base=True, strict_future_exog=True)
+    with pytest.warns(UserWarning, match="exog_mask_col_idx"):
+        forecast_cluster_demands(
+            {"SKU-01": seg["cluster_series"]["SKU-01"]},
+            train_weeks=92,
+            horizon=12,
+            cluster_exog={"SKU-01": seg["cluster_exog"]["SKU-01"]},
+            strict_future_exog=True,
+            price_col_idx={"SKU-01": seg["exog_price_col_idx"]["SKU-01"]},
+        )

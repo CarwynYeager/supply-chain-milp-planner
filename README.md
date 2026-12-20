@@ -23,7 +23,7 @@ On a 12-week, 6-SKU, 3-supplier supply chain network (`W_max = 1,800 m³` wareho
 - **23.44% Total Cost Reduction (`$29,528.89` saved):** Total 12-week operating cost drops from **`$125,951.08`** (Baseline) to **`$96,422.19`** (Optimal MILP).
 - **79.0% Order Consolidation (`62 -> 13` orders):** Fixed ordering costs fall by **`$29,120.00`** (`$36,360.00 -> $7,240.00`), trading a controlled increase in cycle-stock working capital (`1.76 wks` WOS / `29.49x` annualized turnover, still within `78.8%` peak warehouse utilization) for massive setup-cost savings and **`$4,149.44`** lower purchase spend.
 - **Planner-Ready Outputs & Operational KPIs:** Tracks **Average Working Capital Tied Up**, **Average Weeks of Supply (WOS)**, and **Annualized Inventory Turnover** alongside one-click **Export Procurement Plan (`.xlsx`)** (3 formatted sheets: *Executive KPIs*, *PO Schedule*, *Weekly Inventory & Capacity*).
-- **Resilience Under Shock & Rolling-Horizon Demand Uncertainty:** Saves **`21.78%`** under a `-50%` primary supplier capacity disruption and **`22.31%`** under a `+25%` peak demand surge; in 12-week out-of-sample retail rolling-horizon planning, weekly re-optimization cuts realized cost by **`15.34%`** (`$21,249.17` vs. Open-Loop Baseline, and **`16.35%`** / **`18.46%`** vs. Rolling-Horizon Order-up-to / Silver-Meal) while keeping peak warehouse usage feasible (`1,757.2 / 1,800 m³`).
+- **Resilience Under Shock & Rolling-Horizon Demand Uncertainty:** Saves **`21.78%`** under a `-50%` primary supplier capacity disruption and **`22.31%`** under a `+25%` peak demand surge; in 12-week out-of-sample retail rolling-horizon planning, weekly re-optimization cuts realized cost by **`15.03%`** (`$20,736.84` vs. Open-Loop Baseline, and **`17.77%`** / **`16.00%`** vs. Rolling-Horizon Order-up-to / Silver-Meal) while keeping peak warehouse usage feasible (`1,794.6 / 1,800 m³`).
 
 ---
 
@@ -114,7 +114,7 @@ $$\min \sum_{s,i,t} \left( c_{s,i} q_{s,i,t} + K_s \delta_{s,i,t} \right) + \sum
 - **KPI Valuation, SKU Disaggregation & Star Schema Safety:** WOS and Inventory Turnover use **Fulfilled COGS** (`base_unit_cost` on fulfilled demand); Tab 4 SKU disaggregation separates `Median Retail Price` from `Est Unit Cost` (using CSV `unit_cost` when provided, falling back to `Estimated (Cluster Cost-to-Price Ratio)` when `unit_price > 0`, and otherwise `Cluster Standard Cost` consistent with the MILP), flags rows where `Est Unit Cost > Median Retail Price` with `"Negative Margin (Cost > Price)"` in the `"Margin Warning"` column, and ensures cold-start SKUs are registered in `dim_sku` to preserve Star Schema foreign-key integrity.
 - **Economic Parameter Audit & Fill-Rate Floor:** `audit_economic_parameters` flags cases where `backorder_penalty` falls below landed procurement cost or ending inventory is unprotected; an optional `min_fill_rate` floor constraint prevents rational zero-replenishment solutions.
 - **Tightened Big-$M$ & Scale-Aware Order Threshold:** MILP Big-$M$ upper bounds tighten to `w_max / volume` when `enforce_peak_receipt_cap=True`, fixing infeasible `big_m < moq` or `cap_t < moq` order lines to `0`, and active-order counting uses scale-aware `_order_eps` (`max(1e-6, 1e-9 * q_max)` capped at `0.1 * min_pos_moq`).
-- **Benchmark Data:** Default `supply_chain_dataset.json` and `retail_sku_history.csv` are synthetic benchmarks, while `online_retail_II_sku_weekly_train92.csv` is a **semi-synthetic retail benchmark** built on the top-60 continuous-demand SKUs of UCI Online Retail II (with engineered `category`, `is_promo`, and `is_holiday` flags and demand scaled to warehouse capacity).
+- **Benchmark Data:** Default `supply_chain_dataset.json` and `retail_sku_history.csv` are synthetic benchmarks, while `online_retail_II_sku_weekly_train92.csv` is a **semi-synthetic retail benchmark** built on the top-60 SKUs of UCI Online Retail II filtered on training weeks 1–92 across active transaction weeks (90 active weeks, excluding zero-transaction weeks 4 and 56; with engineered `category`, `is_promo`, and `is_holiday` flags and demand scaled to warehouse capacity).
 
 ---
 
@@ -194,14 +194,14 @@ The Streamlit + Plotly application provides interactive decision support across 
 Executed via `python -m src.predict_optimize` (`service_level = 0.95`, `strict_future_exog = True`) on `data/online_retail_II_sku_weekly_train92.csv` (`60` SKUs $\times$ `104` weeks, 12-week holdout):
 
 1. **SKU Grouping:** Consolidates 60 individual SKUs into 6 planning groups (`SKU-01..06`, `6`–`21` SKUs/group) based on historical revenue, demand level, and variability (`Weeks 1–92` only, zero holdout leakage).
-2. **Leak-Free Demand Forecasting & Safety Buffer:** Generates 12-week demand forecasts using strictly historical price/promo/calendar signals (`strict_future_exog = True`) and service-level safety stock buffers (`alpha = 0.95`).
-3. **Rolling-Horizon Re-Optimization & SKU Disaggregation:** Weekly re-optimization absorbs forecast errors to prevent warehouse overflow (`1,757.2 / 1,800 m³` vs. `1,929.6 m³` in Open-Loop), then disaggregates cluster orders back to individual SKUs using historical median SKU prices and the **Largest Remainder Method** (`sum(Allocated Qty) == Cluster Qty`).
+2. **Leak-Free Demand Forecasting & Safety Buffer:** Generates 12-week demand forecasts while zero-masking non-calendar future exogenous signals (`is_promo`, `promo_discount`, `log_price`) when `strict_future_exog = True` (assuming no unannounced promotions or price deviations beyond known weeks, retaining only fixed calendar `is_holiday` flags) and applying service-level safety stock buffers (`alpha = 0.95`).
+3. **Rolling-Horizon Re-Optimization & SKU Disaggregation:** Weekly re-optimization absorbs forecast errors to prevent warehouse overflow (`1,794.6 / 1,800 m³` vs. `2,010.4 m³` in Open-Loop), then disaggregates cluster orders back to individual SKUs using historical median SKU prices and the **Largest Remainder Method** (`sum(Allocated Qty) == Cluster Qty`).
 
 <details>
 <summary>Technical Forecasting & Segmentation Details (Expand)</summary>
 
 - **Segmentation:** `ABC-XYZ` (`CV < 0.20` X, `< 0.40` Y, `>= 0.40` Z, synchronized with SQL) + `PCA(2)` (`74.46%` variance explained) + `Balanced K-Means (min_cluster_size=6)`, all 6 clusters classified as Z-class (`CV 0.557–1.314`).
-- **Forecasting Model Pool & Leakage Guard:** Config E (19 candidates across `trend_fourier`, `log_trend_fourier` with `0.1` closure down-weighting, and `lag_fourier`, plus Winsorization, Huber-IRLS, exponential decay, and 95% Conformal bands) selected via 4-fold `TimeSeriesSplit` with per-fold CV `log_price` masking (`strict_future_exog=True`), achieving **Mean CV WAPE `29.33%`** and **Mean Test WAPE `27.28%`** (`Gap = -2.05%`), with `Bias = Forecast - Actual` (`Fc - Act`), train-only `.bfill()` preventing holdout price leakage, and continuous calendar-window locking `[min_w, min_w + train_weeks)` across auto-clean, audit, and SKU disaggregation (zero holdout leakage even with missing weeks or `week_start_date` inputs).
+- **Forecasting Model Pool & Leakage Guard:** Config E (19 candidates across `trend_fourier`, `log_trend_fourier` with `0.1` closure down-weighting, and `lag_fourier`, plus Winsorization, Huber-IRLS, exponential decay, and 95% Conformal bands) selected via 4-fold `TimeSeriesSplit` with per-fold CV zero-masking of non-calendar future exogenous features (`is_promo`, `promo_discount`, `log_price`) under `strict_future_exog=True` (retaining calendar `is_holiday`), achieving **Mean CV WAPE `30.43%`** and **Mean Test WAPE `27.19%`** (`Gap = -3.24 pp`, run `2026-12-20`, `service_level=0.95`, `strict_future_exog=True`, `scale_to_base=True`, `mip_rel_gap=5e-3`), with `Bias = Forecast - Actual` (`Fc - Act`), train-only `.bfill()` preventing holdout price leakage, and continuous calendar-window locking `[min_w, min_w + train_weeks)` across auto-clean, audit, and SKU disaggregation (zero holdout leakage of non-calendar signals even with missing weeks or `week_start_date` inputs).
 
 </details>
 
@@ -209,14 +209,14 @@ Executed via `python -m src.predict_optimize` (`service_level = 0.95`, `strict_f
 
 | Strategy (Evaluated on Realized Actual Demand) | Realized Total Cost | Orders | Fill Rate | Peak Warehouse | Feasible |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Order-up-to Baseline (Open-Loop)** (Forecast $\to$ Order-up-to $\to$ Actual) | `$138,522.27` | `65` | `100.00%` | `1,093.8 m³` | `Yes` |
-| **Rolling-Horizon Order-up-to Baseline** (Weekly Re-Opt) | `$140,194.65` | `79` | `99.36%` | `1,058.7 m³` | `Yes` |
-| **Rolling-Horizon Silver-Meal Baseline** (Weekly Re-Opt) | `$143,814.66` | `31` | `85.98%` | `2,001.8 / 1,800 m³` | `No` |
-| **Open-Loop PTO** (ML $\to$ MILP $\to$ Actual) | `$106,630.47` | `16` | `99.25%` | `1,929.6 / 1,800 m³` | **`No`** |
-| **Rolling-Horizon Cost-Aware PTO** (Weekly Re-Opt) | **`$117,273.10`** (`-15.34%` vs. Open-Loop Baseline) | `20` | `95.79%` | **`1,757.2 / 1,800 m³`** | **`Yes`** |
-| **Perfect Foresight Oracle** (Actual $\to$ MILP) | `$100,704.75` | `16` | `100.00%` | `1,643.9 m³` | `Yes` |
+| **Order-up-to Baseline (Open-Loop)** (Forecast $\to$ Order-up-to $\to$ Actual) | `$137,963.05` | `66` | `100.00%` | `1,070.7 m³` | `Yes` |
+| **Rolling-Horizon Order-up-to Baseline** (Weekly Re-Opt) | `$142,553.95` | `82` | `99.13%` | `969.0 m³` | `Yes` |
+| **Rolling-Horizon Silver-Meal Baseline** (Weekly Re-Opt) | `$139,550.61` | `35` | `88.80%` | `2,010.5 / 1,800 m³` | `No` |
+| **Open-Loop PTO** (ML $\to$ MILP $\to$ Actual) | `$106,534.38` | `16` | `99.44%` | `2,010.4 / 1,800 m³` | **`No`** |
+| **Rolling-Horizon Cost-Aware PTO** (Weekly Re-Opt) | **`$117,226.21`** (`-15.03%` vs. Open-Loop Baseline) | `22` | `96.16%` | **`1,794.6 / 1,800 m³`** | **`Yes`** |
+| **Perfect Foresight Oracle** (Actual $\to$ MILP) | `$100,759.99` | `15` | `99.60%` | `1,611.6 m³` | `Yes` |
 
-*(Rolling-Horizon Cost-Aware PTO resolves Open-Loop warehouse overflow with `0` failed/fallback weeks, saving `$21,249.17` (`-15.34%`) vs. Open-Loop Baseline, `$22,921.55` (`-16.35%`) vs. RH Order-up-to, and `$26,541.56` (`-18.46%`) vs. RH Silver-Meal, while keeping RH VPI Regret at `+$16,568.35` / `+16.45%` vs. Oracle.)*
+*(Run `2026-12-20`, `service_level=0.95`, `strict_future_exog=True`, `scale_to_base=True`, `mip_rel_gap=5e-3`: Rolling-Horizon Cost-Aware PTO resolves Open-Loop warehouse overflow with `0` failed/fallback weeks, saving `$20,736.84` (`-15.03%`) vs. Open-Loop Baseline, `$25,327.73` (`-17.77%`) vs. RH Order-up-to, and `$22,324.40` (`-16.00%`) vs. RH Silver-Meal, while keeping RH VPI Regret at `+$16,466.22` / `+16.34%` vs. Oracle.)*
 
 ---
 
@@ -297,7 +297,7 @@ python -m streamlit run app.py
 # 5. Build SQLite Star Schema & Power BI CSVs (4 Dim, 4 Fact tables)
 python -m src.star_schema
 
-# 6. Run Automated Verification Suite (133 pytest cases: 87 unit/integration + 46 Hypothesis property-based invariants)
+# 6. Run Automated Verification Suite (137 pytest cases: 91 unit/integration + 46 Hypothesis property-based invariants)
 python -m pytest tests -v
 # Fast local Hypothesis property-test run (dev profile):
 python -m pytest --hypothesis-profile=dev tests/test_properties.py tests/test_property_invariants.py -q
@@ -311,5 +311,5 @@ python scripts/verify_runtime.py
 ## Data Attribution & License
 
 - **Code License:** This repository is released under the [MIT License](LICENSE).
-- **Semi-Synthetic Retail Benchmark (`data/online_retail_II_sku_weekly_train92.csv`):** Derived from the **Online Retail II** dataset by Daqing Chen (2015), UCI Machine Learning Repository (DOI: `10.24432/C5CG6D`), licensed under **CC BY 4.0**. Transformations applied for this planning benchmark: filtered to the top-60 continuous-demand SKUs over 104 weekly buckets, with engineered `category`, `is_promo`, and `is_holiday` indicators and cluster demand scaled to fit the `1,800 m³` warehouse capacity.
+- **Semi-Synthetic Retail Benchmark (`data/online_retail_II_sku_weekly_train92.csv`):** Derived from the **Online Retail II** dataset by Daqing Chen (2015), UCI Machine Learning Repository (DOI: `10.24432/C5CG6D`), licensed under **CC BY 4.0**. Transformations applied for this planning benchmark: filtered on training weeks 1–92 across active transaction weeks (90 active weeks, excluding zero-transaction weeks 4 and 56) to select the top-60 SKUs over 104 weekly buckets, with engineered `category`, `is_promo`, and `is_holiday` indicators and cluster demand scaled to fit the `1,800 m³` warehouse capacity.
 - **Synthetic Network & History Datasets (`data/supply_chain_dataset.json`, `data/retail_sku_history.csv`):** Fully synthetic benchmark datasets created for reproducible optimization testing.
