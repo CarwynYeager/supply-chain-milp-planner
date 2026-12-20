@@ -239,6 +239,7 @@ supply-chain-milp-planner/
 │   └── precomputed_cache.json                  # SHA-256 verified dashboard cache
 │                                               # (plus generated warehouse_sop.db & powerbi_star_schema/ via src.star_schema)
 ├── scripts/
+│   ├── build_uci_benchmark.py                  # Leak-free UCI Online Retail II -> 60x104 CSV builder
 │   └── verify_runtime.py                       # End-to-end runtime & UI smoke verification CLI
 ├── src/
 │   ├── __init__.py
@@ -311,5 +312,5 @@ python scripts/verify_runtime.py
 ## Data Attribution & License
 
 - **Code License:** This repository is released under the [MIT License](LICENSE).
-- **Semi-Synthetic Retail Benchmark (`data/online_retail_II_sku_weekly_train92.csv`):** Derived from the **Online Retail II** dataset by Daqing Chen (2015), UCI Machine Learning Repository (DOI: `10.24432/C5CG6D`), licensed under **CC BY 4.0**. Transformations applied for this planning benchmark: filtered on training weeks 1–92 across active transaction weeks (90 active weeks, excluding zero-transaction weeks 4 and 56, with order–cancellation pairing partitioned at the Week-92 train/test cutoff) to select the top-60 SKUs over 104 weekly buckets, with engineered `category`, `is_promo`, and `is_holiday` indicators and cluster demand scaled to fit the `1,800 m³` warehouse capacity.
+- **Semi-Synthetic Retail Benchmark (`data/online_retail_II_sku_weekly_train92.csv`):** Derived from the **Online Retail II** dataset by Daqing Chen (2015), UCI Machine Learning Repository (DOI: `10.24432/C5CG6D`), licensed under **CC BY 4.0**. Transformations applied for this planning benchmark: filtered on training weeks 1–92 across active transaction weeks (90 active weeks, excluding zero-transaction weeks 4 and 56, with order–cancellation pairing partitioned at the Week-92 train/test cutoff) to select the top-60 SKUs over 104 weekly buckets, with engineered `category`, `is_promo`, and `is_holiday` indicators and cluster demand scaled to fit the `1,800 m³` warehouse capacity. Reproducible from the raw UCI workbook via `python scripts/build_uci_benchmark.py --input path/to/online_retail_II.xlsx --output data/online_retail_II_sku_weekly_train92.csv`.
 - **Synthetic Network & History Datasets (`data/supply_chain_dataset.json`, `data/retail_sku_history.csv`):** Fully synthetic benchmark datasets created for reproducible optimization testing.
