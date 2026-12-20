@@ -110,8 +110,8 @@ $$\min \sum_{s,i,t} \left( c_{s,i} q_{s,i,t} + K_s \delta_{s,i,t} \right) + \sum
 - **Per-line Fixed Cost (Default):** Setup cost $K_s$ is incurred per `(supplier, SKU, week)` order line by default; enabling **Joint Replenishment** consolidates shared fixed costs across SKUs ordered from the same supplier in the same week.
 - **Horizon Boundary & End-of-Horizon Inventory (Default):** Orders with $t + \ell_s > T$ are excluded and terminal salvage value is zero by default; enabling **Enforce Ending Inventory >= Safety Stock** preserves end-of-horizon buffer stock and disallows terminal backorders.
 - **Optional Operational Policies & Dynamic Units:** Case-pack lot multiples (`pack_size`), weekly/total spend budget caps, **Mid-Week Receipt Cap** ($I_{t-1} + \text{arrivals} \le W_{\max}$), and custom `currency_unit` / `volume_unit` metadata in uploaded JSON datasets are supported (all optional policy constraints default to OFF to preserve baseline benchmark comparability).
-- **Warehouse Cap & Receiving Peak:** $W_{\max}$ constrains ending on-hand inventory volume $\sum_i v_i I_{i,t}$ by default, while `Peak Mid-Week Receipt Volume` is tracked and can be constrained via `enforce_peak_receipt_cap`.
-- **KPI Valuation & SKU Disaggregation:** WOS and Inventory Turnover use **Fulfilled COGS** (`base_unit_cost` on fulfilled demand); Tab 4 SKU disaggregation separates `Median Retail Price` from `Est Unit Cost` (using CSV `unit_cost` when provided, or `Cluster Standard Cost` consistent with the MILP) and flags rows where `Est Unit Cost > Median Retail Price` with `"Negative Margin (Cost > Price)"` in the `"Margin Warning"` column.
+- **Warehouse Cap & Receiving Peak:** $W_{\max}$ constrains ending on-hand inventory volume $\sum_i v_i I_{i,t}$ by default, while `Peak Mid-Week Receipt Volume` is tracked and can be constrained via `enforce_peak_receipt_cap`; an optional `allow_warehouse_slack` soft-cap fallback keeps rolling-horizon re-optimization feasible when warehouse capacity is tight.
+- **KPI Valuation, SKU Disaggregation & Star Schema Safety:** WOS and Inventory Turnover use **Fulfilled COGS** (`base_unit_cost` on fulfilled demand); Tab 4 SKU disaggregation separates `Median Retail Price` from `Est Unit Cost` (using CSV `unit_cost` when provided, falling back to `Estimated (Cluster Cost-to-Price Ratio)` when `unit_price > 0`, and otherwise `Cluster Standard Cost` consistent with the MILP), flags rows where `Est Unit Cost > Median Retail Price` with `"Negative Margin (Cost > Price)"` in the `"Margin Warning"` column, and ensures cold-start SKUs are registered in `dim_sku` to preserve Star Schema foreign-key integrity.
 - **Economic Parameter Audit & Fill-Rate Floor:** `audit_economic_parameters` flags cases where `backorder_penalty` falls below landed procurement cost or ending inventory is unprotected; an optional `min_fill_rate` floor constraint prevents rational zero-replenishment solutions.
 - **Tightened Big-$M$ & Scale-Aware Order Threshold:** MILP Big-$M$ upper bounds tighten to `w_max / volume` when `enforce_peak_receipt_cap=True`, fixing infeasible `big_m < moq` or `cap_t < moq` order lines to `0`, and active-order counting uses scale-aware `_order_eps` (`max(1e-6, 1e-9 * q_max)` capped at `0.1 * min_pos_moq`).
 - **Benchmark Data:** Default `supply_chain_dataset.json` and `retail_sku_history.csv` are synthetic benchmarks, while `online_retail_II_sku_weekly_train92.csv` is a **semi-synthetic retail benchmark** built on the top-60 continuous-demand SKUs of UCI Online Retail II (with engineered `category`, `is_promo`, and `is_holiday` flags and demand scaled to warehouse capacity).
@@ -264,6 +264,7 @@ supply-chain-milp-planner/
 └── tests/
     ├── __init__.py
     ├── conftest.py                             # Shared pytest fixtures
+    ├── _hyp.py                                 # Shared Hypothesis dev/CI profile configuration
     ├── fixtures/                               # Static test datasets (retail_sku_history_test.csv, supply_chain_dataset_test.json)
     ├── test_model.py                           # MILP solver, heuristic baseline, stress-test & policy constraint tests
     ├── test_predict_optimize.py                # Config E forecasting, anti-leakage, rolling-horizon PTO & UCI tests
@@ -296,8 +297,10 @@ python -m streamlit run app.py
 # 5. Build SQLite Star Schema & Power BI CSVs (4 Dim, 4 Fact tables)
 python -m src.star_schema
 
-# 6. Run Automated Verification Suite (118 pytest cases incl. 36 Hypothesis property-based invariants)
+# 6. Run Automated Verification Suite (133 pytest cases: 87 unit/integration + 46 Hypothesis property-based invariants)
 python -m pytest tests -v
+# Fast local Hypothesis property-test run (dev profile):
+python -m pytest --hypothesis-profile=dev tests/test_properties.py tests/test_property_invariants.py -q
 
 # 7. Run End-to-End Runtime & UI Smoke Check (RUNTIME_VERIFY_PASS=True)
 python scripts/verify_runtime.py
