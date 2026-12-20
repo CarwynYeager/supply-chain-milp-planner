@@ -398,9 +398,9 @@ def test_prop_normalize_retail_history_date_monotonicity_and_idempotency(offsets
     })
     out = normalize_retail_history_df(df)
     assert "week" in out.columns
-    uniq_dates = sorted(set(dates))
-    expected_map = {d: idx + 1 for idx, d in enumerate(uniq_dates)}
-    assert list(out["week"]) == [expected_map[d] for d in dates]
+    min_off = min(offsets)
+    expected = [int(o) - min_off + 1 for o in offsets]
+    assert list(out["week"]) == expected
     out2 = normalize_retail_history_df(out)
     assert out2.equals(out)
 

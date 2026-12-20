@@ -259,3 +259,30 @@ def _build_schedule_rows(plan: dict, sc_data: dict, start_week: int = 1, plan_st
                     }
                 )
     return rows
+
+
+def format_milp_cost_label(opt: dict) -> str:
+    if opt.get("optimal", True):
+        return "Optimal MILP Total Cost"
+    gap = opt.get("achieved_gap")
+    if gap is not None:
+        return f"Feasible MILP Cost (Time Limit, gap {float(gap) * 100:.2f}%)"
+    return "Feasible MILP Cost (Time Limit)"
+
+
+def get_low_fill_rate_warning(fill_rate: float, end_of_horizon_safety: bool, threshold: float = 0.80, context: str = "MILP") -> str | None:
+    if fill_rate >= threshold:
+        return None
+    pct = fill_rate * 100.0
+    thr_pct = threshold * 100.0
+    if not end_of_horizon_safety:
+        return (
+            f"Low {context} On-Time Fill Rate ({pct:.1f}% < {thr_pct:.0f}%): "
+            "when backorder_penalty is close to or lower than base_unit_cost without end-of-horizon inventory protection, "
+            "pure cost minimization may under-order late-horizon demand. "
+            "Enable 'Enforce Ending Inventory >= Safety Stock' in Operational Policy Controls or raise backorder_penalty."
+        )
+    return (
+        f"Low {context} On-Time Fill Rate ({pct:.1f}% < {thr_pct:.0f}%): "
+        "check supplier capacity, warehouse cap, or increase backorder_penalty if higher service is required."
+    )

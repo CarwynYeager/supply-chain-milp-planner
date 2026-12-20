@@ -74,9 +74,18 @@ def _kmeans(x: np.ndarray, k: int, n_init: int = 20, seed: int = 42, max_iter: i
 
 
 def _winsorize_train(y: np.ndarray) -> np.ndarray:
-    med = float(np.median(y))
-    mad = float(np.median(np.abs(y - med)))
-    return np.minimum(y, med + 3.5 * 1.4826 * mad) if mad > 1e-9 else y.copy()
+    y_arr = np.asarray(y, dtype=float)
+    med = float(np.median(y_arr))
+    mad = float(np.median(np.abs(y_arr - med)))
+    if mad > 1e-9:
+        return np.minimum(y_arr, med + 3.5 * 1.4826 * mad)
+    pos = y_arr[y_arr > 0.0]
+    if pos.size >= 3:
+        p_med = float(np.median(pos))
+        p_mad = float(np.median(np.abs(pos - p_med)))
+        cap = p_med + 3.5 * 1.4826 * p_mad if p_mad > 1e-9 else float(np.quantile(pos, 0.95))
+        return np.minimum(y_arr, cap)
+    return y_arr.copy()
 
 
 def _w_ridge_fit(x_tr: np.ndarray, y_tr: np.ndarray, alpha: float = 10.0, weights: np.ndarray | None = None, huber: bool = False, n_irls: int = 5) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
@@ -136,10 +145,9 @@ def generate_retail_history(path: Path = SYNTHETIC_HISTORY_PATH, seed: int = 42)
 
 def _map_dates_to_weeks(series: pd.Series) -> pd.Series | None:
     dt = pd.to_datetime(series, errors="coerce")
-    if not dt.notna().all():
+    if not dt.notna().all() or dt.empty:
         return None
-    mapping = {d: idx + 1 for idx, d in enumerate(sorted(dt.unique()))}
-    return dt.map(mapping).astype(int)
+    return (((dt - dt.min()).dt.days // 7) + 1).astype(int)
 
 
 def normalize_retail_history_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -159,7 +167,7 @@ def normalize_retail_history_df(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def clean_retail_history_df(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+def clean_retail_history_df(df: pd.DataFrame, train_weeks: int | None = None) -> tuple[pd.DataFrame, dict]:
     if not isinstance(df, pd.DataFrame) or df.empty:
         return df, {"dropped_rows": 0, "clamped_negative_rows": 0, "imputed_price_rows": 0, "dedup_merged_rows": 0}
     out = normalize_retail_history_df(df.copy())
@@ -179,23 +187,33 @@ def clean_retail_history_df(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     if "demand" not in out.columns:
         out["demand"] = 0.0
     out["demand"] = pd.to_numeric(out["demand"], errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0)
-    neg_mask = out["demand"] < 0.0
-    clamped_negative_rows = int(neg_mask.sum())
-    if clamped_negative_rows > 0:
-        out.loc[neg_mask, "demand"] = 0.0
     if "unit_price" not in out.columns:
         out["unit_price"] = 1.0
     out["unit_price"] = pd.to_numeric(out["unit_price"], errors="coerce").replace([np.inf, -np.inf], np.nan)
     bad_price = out["unit_price"].isna() | (out["unit_price"] <= 0.0)
     imputed_price_rows = int(bad_price.sum())
     if imputed_price_rows > 0:
-        valid_p = out.loc[~bad_price]
+        if train_weeks is not None and train_weeks > 0:
+            min_w = int(out["week"].min())
+            tr_weeks = set(range(min_w, min_w + int(train_weeks)))
+            valid_p = out.loc[(~bad_price) & out["week"].isin(tr_weeks)]
+            if valid_p.empty:
+                valid_p = out.loc[~bad_price]
+        else:
+            valid_p = out.loc[~bad_price]
         global_med = float(valid_p["unit_price"].median()) if not valid_p.empty else 1.0
         sku_med = valid_p.groupby("sku_id")["unit_price"].median().to_dict() if not valid_p.empty else {}
         out.loc[bad_price, "unit_price"] = out.loc[bad_price, "sku_id"].map(sku_med).fillna(global_med)
     for col in EXOG_COLS:
         if col in out.columns:
             out[col] = pd.to_numeric(out[col], errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0)
+            if col in ("is_promo", "is_holiday"):
+                out[col] = out[col].clip(0.0, 1.0)
+            elif col == "promo_discount":
+                pct_mask = (out[col] > 1.0) & (out[col] <= 100.0)
+                if pct_mask.any():
+                    out.loc[pct_mask, col] = out.loc[pct_mask, col] / 100.0
+                out[col] = out[col].clip(0.0, 1.0)
     if "unit_cost" in out.columns:
         out["unit_cost"] = pd.to_numeric(out["unit_cost"], errors="coerce").replace([np.inf, -np.inf], np.nan)
         bad_cost = out["unit_cost"].isna() | (out["unit_cost"] <= 0.0)
@@ -211,6 +229,10 @@ def clean_retail_history_df(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
             agg_spec["unit_cost"] = "median"
         out = out.groupby(["sku_id", "week"], as_index=False).agg(agg_spec)
     dedup_merged_rows = pre_dedup - len(out)
+    neg_mask = out["demand"] < 0.0
+    clamped_negative_rows = int(neg_mask.sum())
+    if clamped_negative_rows > 0:
+        out.loc[neg_mask, "demand"] = 0.0
     return out.sort_values(["sku_id", "week"]).reset_index(drop=True), {
         "dropped_rows": dropped_rows,
         "clamped_negative_rows": clamped_negative_rows,
@@ -279,8 +301,8 @@ def audit_retail_history(df: pd.DataFrame, train_weeks: int | None = None) -> li
     if out_cnt > 0:
         warnings.append(f"Detected {out_cnt} row(s) with extreme unit_price (>3x or <0.33x SKU median).")
     if train_weeks is not None and train_weeks > 0:
-        all_weeks = sorted(df["week"].unique())
-        tr_set = set(all_weeks[:train_weeks])
+        min_w = int(df["week"].min())
+        tr_set = set(range(min_w, min_w + int(train_weeks)))
         tr_skus = set(df[df["week"].isin(tr_set)]["sku_id"].unique())
         cold_skus = sorted(set(df["sku_id"].unique()) - tr_skus)
         if cold_skus:
@@ -293,20 +315,22 @@ def segment_skus(history_df: pd.DataFrame, train_weeks: int = 92, base_data: dic
     base_data = base_data or load_sc_data()
     curr = str(currency_unit or base_data.get("currency_unit", "USD"))
     sku_ids = [sku["id"] for sku in base_data["skus"]]
-    all_weeks = sorted(history_df["week"].unique())
+    all_weeks = list(range(int(history_df["week"].min()), int(history_df["week"].max()) + 1))
     tr = history_df[history_df["week"].isin(set(all_weeks[:train_weeks]))].copy()
     is_q4 = ((tr["week"] - 1) % 52) >= 39
     tr["rev"], tr["q4"], tr["nq4"], tr["act"] = tr["demand"] * tr["unit_price"], np.where(is_q4, tr["demand"], np.nan), np.where(~is_q4, tr["demand"], np.nan), (tr["demand"] > 0.0).astype(float)
     feat = tr.groupby("sku_id", as_index=False).agg(category=("category", "first"), unit_price=("unit_price", "first"), total_revenue=("rev", "sum"), mean_demand=("demand", "mean"), std_demand=("demand", "std"), order_frequency=("act", "mean"), q4_mean=("q4", "mean"), non_q4_mean=("nq4", "mean")).sort_values("total_revenue", ascending=False).reset_index(drop=True)
     feat["std_demand"] = feat["std_demand"].fillna(0.0)
     feat["cv"] = feat["std_demand"] / np.maximum(feat["mean_demand"], 1e-6)
-    feat["seasonality_ratio"] = (feat["q4_mean"] / np.maximum(feat["non_q4_mean"], 1e-6)).fillna(1.0)
+    feat["seasonality_ratio"] = (feat["q4_mean"] / np.maximum(feat["non_q4_mean"], 1e-6)).fillna(1.0).clip(0.0, 10.0)
     feat = feat.drop(columns=["q4_mean", "non_q4_mean"])
     feat["cum_rev_share"] = feat["total_revenue"].cumsum() / max(float(feat["total_revenue"].sum()), 1e-6)
     feat["abc"] = np.where((feat.index == 0) | (feat["cum_rev_share"] <= 0.80), "A", np.where(feat["cum_rev_share"] <= 0.95, "B", "C"))
     feat["xyz"] = np.where(feat["cv"] < 0.20, "X", np.where(feat["cv"] < 0.40, "Y", "Z"))
     feat["abc_xyz"] = feat["abc"] + feat["xyz"]
-    x_s, _, _ = _standardize(feat[["total_revenue", "mean_demand", "cv", "order_frequency", "seasonality_ratio"]].to_numpy(dtype=float))
+    x_raw = feat[["total_revenue", "mean_demand", "cv", "order_frequency", "seasonality_ratio"]].to_numpy(dtype=float)
+    x_raw[:, 2] = np.clip(x_raw[:, 2], 0.0, 5.0)
+    x_s, _, _ = _standardize(x_raw)
     coords, pca_var = _pca_2d(x_s)
     feat["pca_1"], feat["pca_2"] = coords[:, 0], coords[:, 1]
     feat["raw_cluster"] = _kmeans(x_s, len(sku_ids), min_size=min_cluster_size)
@@ -317,7 +341,7 @@ def segment_skus(history_df: pd.DataFrame, train_weeks: int = 92, base_data: dic
     wc = merged_hist.groupby(["cluster_sku", "week"])["demand"].sum().unstack(fill_value=0.0)
     exog_cols = [c for c in EXOG_COLS if c in history_df.columns]
     exog_frames = {col: merged_hist.groupby(["cluster_sku", "week"])[col].mean().unstack(fill_value=0.0) for col in exog_cols}
-    wp = merged_hist.groupby(["cluster_sku", "week"])["unit_price"].mean().unstack()
+    wp = merged_hist.groupby(["cluster_sku", "week"])["unit_price"].median().unstack()
     c_series, cluster_exog, rows, scale_factors = {}, {}, [], {}
     for c_id in sku_ids:
         raw_s = wc.loc[c_id].reindex(all_weeks, fill_value=0.0).to_numpy(dtype=float)
@@ -333,7 +357,7 @@ def segment_skus(history_df: pd.DataFrame, train_weeks: int = 92, base_data: dic
         p_test = raw_p.iloc[train_weeks:].ffill()
         p_s = pd.concat([p_train, p_test]).ffill().to_numpy(dtype=float)
         med_p = max(float(np.median(p_s[:train_weeks])), 1e-6)
-        lp = np.log(np.maximum(p_s, 1e-6) / med_p)
+        lp = np.clip(np.log(np.maximum(p_s, 1e-6) / med_p), -2.0, 2.0)
         if strict_future_exog and train_weeks < len(lp):
             lp[train_weeks:] = 0.0
         if float(np.std(lp[:train_weeks])) > 1e-4:
@@ -371,6 +395,17 @@ def detect_scale_mismatch(cluster_series: dict, base_data: dict, train_weeks: in
     return warnings
 
 
+def get_custom_csv_scale_warning(has_custom_csv: bool, has_custom_json: bool, scale_to_base: bool, warehouse_buffer_pct: float = 0.0) -> str | None:
+    if not has_custom_csv or has_custom_json or not scale_to_base:
+        return None
+    buf_hint = " or set Live Warehouse Capacity Buffer to 10%" if warehouse_buffer_pct < 0.05 else ""
+    return (
+        "Custom CSV with default network and scaling enabled ('Scale cluster demand to warehouse capacity'): "
+        "differing SKU demand distributions can cause Rolling-Horizon infeasibility or warehouse cap violations. "
+        f"Upload a matching Supply Chain JSON (and disable scaling){buf_hint}."
+    )
+
+
 def _det_mat(t: np.ndarray, exog: np.ndarray | None = None) -> np.ndarray:
     w2, w4 = 2.0 * np.pi * t / 52.0, 4.0 * np.pi * t / 52.0
     base = np.column_stack([t, np.sin(w2), np.cos(w2), np.sin(w4), np.cos(w4)])
@@ -388,10 +423,10 @@ def _build_robust_candidates() -> list[dict]:
     for alpha in (1.0, 10.0):
         for decay in (1.0, 0.98):
             for use_exog in (True, False):
-                cands.append({"kind": "trend_fourier", "alpha": float(alpha), "decay": float(decay), "use_exog": bool(use_exog), "huber": True, "winz": True, "downweight_zero": False})
+                cands.append({"kind": "trend_fourier", "alpha": float(alpha), "decay": float(decay), "use_exog": bool(use_exog), "huber": True, "winz": True, "downweight_zero": bool(decay < 1.0)})
                 cands.append({"kind": "log_trend_fourier", "alpha": float(alpha), "decay": float(decay), "use_exog": bool(use_exog), "huber": True, "winz": True, "downweight_zero": True})
     for alpha in (3.0, 10.0, 30.0):
-        cands.append({"kind": "lag_fourier", "alpha": float(alpha), "decay": 1.0, "use_exog": True, "huber": True, "winz": True, "downweight_zero": False})
+        cands.append({"kind": "lag_fourier", "alpha": float(alpha), "decay": 1.0, "use_exog": True, "huber": True, "winz": True, "downweight_zero": True})
     return cands
 
 
@@ -423,6 +458,8 @@ def _fit_forecast_candidate(s: np.ndarray, train_end: int, step_h: int, spec: di
         s_fit[:train_end] = y_fit
     t_lag = np.arange(12, train_end)
     w = decay ** (train_end - 1 - t_lag)
+    if dw_zero:
+        w = np.where(s[12:train_end] <= 1e-6, w * 0.1, w)
     m = _w_ridge_fit(_lag_mat(s_fit, t_lag, ex), s_fit[12:train_end], alpha=alpha, weights=w, huber=huber)
     buf = np.empty(train_end + step_h, dtype=float)
     buf[:train_end] = s_fit[:train_end]
@@ -569,14 +606,14 @@ def _build_sku_breakdown(act_data: dict, fc: dict, pto_act: dict, rh_act: dict, 
 
 def disaggregate_cluster_orders(q: np.ndarray, data: dict, history_df: pd.DataFrame, seg: dict, train_weeks: int, start_week: int = 1, recent_window: int = 12) -> pd.DataFrame:
     feat_df = seg["sku_features_df"]
-    all_weeks = sorted(history_df["week"].unique())
-    tr_weeks = all_weeks[:train_weeks]
-    tr_df = history_df[history_df["week"].isin(set(tr_weeks))]
+    min_w = int(history_df["week"].min())
+    tr_end = min_w + int(train_weeks)
+    tr_df = history_df[(history_df["week"] >= min_w) & (history_df["week"] < tr_end)]
     sku_med_prices = tr_df.groupby("sku_id")["unit_price"].median().to_dict()
     has_unit_cost = "unit_cost" in tr_df.columns
     sku_med_costs = tr_df.groupby("sku_id")["unit_cost"].median().to_dict() if has_unit_cost else {}
-    rec_weeks = set(tr_weeks[-min(recent_window, len(tr_weeks)):])
-    rec_df = history_df[history_df["week"].isin(rec_weeks)]
+    rec_start = max(min_w, tr_end - min(int(recent_window), int(train_weeks)))
+    rec_df = history_df[(history_df["week"] >= rec_start) & (history_df["week"] < tr_end)]
     rec_means = rec_df.groupby("sku_id")["demand"].mean().to_dict()
     cluster_weights: dict[str, list[tuple[str, str, float, float, float | None]]] = {}
     for c_id in [s["id"] for s in data["skus"]]:
@@ -642,6 +679,8 @@ def disaggregate_cluster_orders(q: np.ndarray, data: dict, history_df: pd.DataFr
                         if ps_int > 0 and (aq % ps_int != 0):
                             advisories.append(f"Not multiple of Pack ({ps_int})")
                         advisory_str = "; ".join(advisories) if advisories else "OK"
+                        sku_price_r = round(sku_price, 2)
+                        margin_warn = "Negative Margin (Cost > Price)" if uc > sku_price_r + 1e-9 else "OK"
                         rows.append({
                             "Order Week": f"Wk {start_week + t}",
                             "Arrival Week": f"Wk {start_week + t + lead}",
@@ -652,20 +691,21 @@ def disaggregate_cluster_orders(q: np.ndarray, data: dict, history_df: pd.DataFr
                             "Cluster Qty": target_int,
                             "Weight (%)": round(w * 100.0, 2),
                             "Allocated Qty": int(aq),
-                            "Median Retail Price": round(sku_price, 2),
+                            "Median Retail Price": sku_price_r,
                             "Est Unit Cost": uc,
                             "Cost Basis": cost_basis,
                             "Est Purchase Spend": round(aq * uc, 2),
                             "MOQ / Pack Advisory": advisory_str,
+                            "Margin Warning": margin_warn,
                         })
-    cols = ["Order Week", "Arrival Week", "Supplier", "Cluster Group", "SKU ID", "Category", "Cluster Qty", "Weight (%)", "Allocated Qty", "Median Retail Price", "Est Unit Cost", "Cost Basis", "Est Purchase Spend", "MOQ / Pack Advisory"]
+    cols = ["Order Week", "Arrival Week", "Supplier", "Cluster Group", "SKU ID", "Category", "Cluster Qty", "Weight (%)", "Allocated Qty", "Median Retail Price", "Est Unit Cost", "Cost Basis", "Est Purchase Spend", "MOQ / Pack Advisory", "Margin Warning"]
     return pd.DataFrame(rows, columns=cols)
 
 
 def _prepare_pto_inputs(history_df: pd.DataFrame | None, base_data: dict | None) -> tuple[pd.DataFrame, dict, int, int, float, dict[str, float]]:
     df = normalize_retail_history_df(load_retail_history() if history_df is None else history_df)
     data = load_sc_data() if base_data is None else base_data
-    horizon, total_weeks = int(data["horizon"]), int(df["week"].nunique())
+    horizon, total_weeks = int(data["horizon"]), int(df["week"].max() - df["week"].min() + 1)
     p_lead = max(1.0, float(min(data["suppliers"], key=lambda s: float(s["price_multiplier"]))["lead_time"]))
     cost_ratios = {s["id"]: float(s["backorder_penalty"]) / max(float(s["backorder_penalty"]) + float(s["holding_cost"]), 1e-6) for s in data["skus"]}
     return df, data, horizon, total_weeks, p_lead, cost_ratios

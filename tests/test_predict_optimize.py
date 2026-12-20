@@ -374,3 +374,197 @@ def test_live_plan_warehouse_buffer_and_wk1_action_df() -> None:
     wk1_df = res["wk1_action_df"]
     assert not wk1_df.empty
     assert set(wk1_df["Order Week"].unique()) == {f"Wk {res['forecast_start_week']}"}
+
+
+def test_winsorize_train_handles_zero_mad_intermittent_series() -> None:
+    from src.predict_optimize import _winsorize_train
+
+    y = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 3.0, 2.0, 500.0])
+    w = _winsorize_train(y)
+    assert float(w[-1]) < 20.0
+    assert float(w[6]) == 2.0
+
+
+def test_segment_skus_robust_to_q4_only_sku_and_price_outlier() -> None:
+    sc = load_sc_data()
+    df = load_retail_history(SYNTHETIC_HISTORY_PATH).copy()
+    q4_sku = "RET-01"
+    df.loc[(df["sku_id"] == q4_sku) & (((df["week"] - 1) % 52) < 39), "demand"] = 0.0
+    df.loc[(df["sku_id"] == q4_sku) & (df["week"] == 5), "unit_price"] = df.loc[df["sku_id"] == q4_sku, "unit_price"].median() * 100.0
+    seg = segment_skus(df, train_weeks=92, base_data=sc, strict_future_exog=True)
+    feat = seg["sku_features_df"]
+    q4_row = feat[feat["sku_id"] == q4_sku].iloc[0]
+    assert float(q4_row["seasonality_ratio"]) <= 10.0
+    assert np.isfinite(seg["pca_explained_variance"]) and seg["pca_explained_variance"] > 0.45
+    for c_ex in seg["cluster_exog"].values():
+        if c_ex.shape[1] > 0:
+            assert np.all(np.abs(c_ex[:, -1]) <= 2.0 + 1e-9)
+
+
+def test_map_dates_to_weeks_preserves_calendar_gaps() -> None:
+    from src.predict_optimize import normalize_retail_history_df
+
+    df = pd.DataFrame({
+        "week_start_date": ["2024-01-01", "2024-01-08", "2024-01-29"],
+        "sku_id": ["S1", "S1", "S1"],
+        "category": ["C", "C", "C"],
+        "demand": [10.0, 12.0, 15.0],
+        "unit_price": [5.0, 5.0, 5.0],
+    })
+    out = normalize_retail_history_df(df)
+    assert list(out["week"]) == [1, 2, 5]
+
+
+def test_clean_retail_history_net_demand_exog_bounds_and_no_price_leakage() -> None:
+    from src.predict_optimize import clean_retail_history_df
+
+    df = pd.DataFrame({
+        "week": [1, 1, 2, 3, 4],
+        "sku_id": ["S1", "S1", "S1", "S1", "S1"],
+        "category": ["C", "C", "C", "C", "C"],
+        "demand": [100.0, -100.0, 10.0, 12.0, 14.0],
+        "unit_price": [10.0, 10.0, np.nan, 10.0, 500.0],
+        "is_promo": [5.0, 0.0, 0.0, -1.0, 1.0],
+        "promo_discount": [25.0, 0.0, 0.15, 150.0, 0.0],
+    })
+    cleaned, stats = clean_retail_history_df(df, train_weeks=3)
+    assert stats["dedup_merged_rows"] == 1
+    assert stats["clamped_negative_rows"] == 0
+    assert float(cleaned.loc[cleaned["week"] == 1, "demand"].iloc[0]) == 0.0
+    assert float(cleaned.loc[cleaned["week"] == 2, "unit_price"].iloc[0]) == 10.0
+    assert float(cleaned.loc[cleaned["week"] == 1, "is_promo"].iloc[0]) == 1.0
+    assert float(cleaned.loc[cleaned["week"] == 3, "is_promo"].iloc[0]) == 0.0
+    assert abs(float(cleaned.loc[cleaned["week"] == 1, "promo_discount"].iloc[0]) - 0.25) <= 1e-9
+    assert float(cleaned.loc[cleaned["week"] == 3, "promo_discount"].iloc[0]) == 1.0
+
+
+def test_format_milp_cost_label_and_low_fill_rate_warning() -> None:
+    from src.reporting import format_milp_cost_label, get_low_fill_rate_warning
+
+    assert format_milp_cost_label({"optimal": True, "achieved_gap": 0.0}) == "Optimal MILP Total Cost"
+    assert format_milp_cost_label({"optimal": False, "achieved_gap": 0.0007}) == "Feasible MILP Cost (Time Limit, gap 0.07%)"
+    assert format_milp_cost_label({"optimal": False, "achieved_gap": None}) == "Feasible MILP Cost (Time Limit)"
+
+    w_no_safety = get_low_fill_rate_warning(0.637, end_of_horizon_safety=False)
+    assert w_no_safety is not None
+    assert "63.7%" in w_no_safety
+    assert "Enforce Ending Inventory >= Safety Stock" in w_no_safety
+
+    w_with_safety = get_low_fill_rate_warning(0.637, end_of_horizon_safety=True)
+    assert w_with_safety is not None
+    assert "63.7%" in w_with_safety
+    assert "supplier capacity" in w_with_safety
+
+    assert get_low_fill_rate_warning(0.945, end_of_horizon_safety=False) is None
+
+
+def test_disaggregation_margin_warning_flags_negative_margin() -> None:
+    from src.predict_optimize import disaggregate_cluster_orders
+
+    sc = load_sc_data()
+    c0 = sc["skus"][0]["id"]
+    sup0 = sc["suppliers"][0]
+    pm = float(sup0["price_multiplier"])
+    history_df = pd.DataFrame({
+        "week": [1, 1, 2, 2],
+        "sku_id": ["SKU-NEG", "SKU-POS", "SKU-NEG", "SKU-POS"],
+        "category": ["Office", "Office", "Office", "Office"],
+        "demand": [10.0, 10.0, 10.0, 10.0],
+        "unit_price": [4.0, 20.0, 4.0, 20.0],
+        "unit_cost": [5.0 / pm, 5.0 / pm, 5.0 / pm, 5.0 / pm],
+    })
+    feat_df = pd.DataFrame({
+        "sku_id": ["SKU-NEG", "SKU-POS"],
+        "category": ["Office", "Office"],
+        "cluster_sku": [c0, c0],
+        "mean_demand": [10.0, 10.0],
+        "unit_price": [4.0, 20.0],
+    })
+    q = np.zeros((len(sc["suppliers"]), len(sc["skus"]), int(sc["horizon"])), dtype=float)
+    q[0, 0, 0] = 20.0
+    dis_df = disaggregate_cluster_orders(q, sc, history_df, {"sku_features_df": feat_df}, train_weeks=2, start_week=3)
+    assert "Margin Warning" in dis_df.columns
+    neg_row = dis_df[dis_df["SKU ID"] == "SKU-NEG"].iloc[0]
+    pos_row = dis_df[dis_df["SKU ID"] == "SKU-POS"].iloc[0]
+    assert neg_row["Margin Warning"] == "Negative Margin (Cost > Price)"
+    assert pos_row["Margin Warning"] == "OK"
+
+
+def test_custom_csv_scale_warning_behavior() -> None:
+    from src.predict_optimize import get_custom_csv_scale_warning
+
+    warn = get_custom_csv_scale_warning(has_custom_csv=True, has_custom_json=False, scale_to_base=True, warehouse_buffer_pct=0.0)
+    assert warn is not None
+    assert "Supply Chain JSON" in warn
+    assert "10%" in warn
+
+    assert get_custom_csv_scale_warning(has_custom_csv=True, has_custom_json=True, scale_to_base=True) is None
+    assert get_custom_csv_scale_warning(has_custom_csv=True, has_custom_json=False, scale_to_base=False) is None
+    assert get_custom_csv_scale_warning(has_custom_csv=False, has_custom_json=False, scale_to_base=True) is None
+
+
+def test_calendar_gap_no_holdout_leakage_in_clean_audit_and_disaggregate() -> None:
+    from src.predict_optimize import audit_retail_history, clean_retail_history_df, disaggregate_cluster_orders
+
+    sc = load_sc_data()
+    c0 = sc["skus"][0]["id"]
+    weeks = [1, 2, 6, 7, 13, 14, 15, 16, 17, 18, 19, 20]
+    df = pd.DataFrame({
+        "week": weeks,
+        "sku_id": ["S1"] * len(weeks),
+        "category": ["Office"] * len(weeks),
+        "demand": [10.0] * len(weeks),
+        "unit_price": [10.0, np.nan, np.nan, 10.0, 500.0, 500.0, 500.0, 500.0, 500.0, 500.0, 500.0, 500.0],
+    })
+    cleaned, _ = clean_retail_history_df(df, train_weeks=12)
+    assert float(cleaned.loc[cleaned["week"] == 2, "unit_price"].iloc[0]) == 10.0
+    assert float(cleaned.loc[cleaned["week"] == 6, "unit_price"].iloc[0]) == 10.0
+
+    df_cold = pd.concat([
+        cleaned,
+        pd.DataFrame({
+            "week": [13, 14],
+            "sku_id": ["COLD-SKU", "COLD-SKU"],
+            "category": ["Office", "Office"],
+            "demand": [5.0, 5.0],
+            "unit_price": [20.0, 20.0],
+        }),
+    ], ignore_index=True)
+    warns = audit_retail_history(df_cold, train_weeks=12)
+    assert any("COLD-SKU" in w for w in warns)
+
+    feat_df = pd.DataFrame({
+        "sku_id": ["S1"],
+        "category": ["Office"],
+        "cluster_sku": [c0],
+        "mean_demand": [10.0],
+        "unit_price": [10.0],
+    })
+    q = np.zeros((len(sc["suppliers"]), len(sc["skus"]), int(sc["horizon"])), dtype=float)
+    q[0, 0, 0] = 10.0
+    dis_df = disaggregate_cluster_orders(q, sc, cleaned, {"sku_features_df": feat_df}, train_weeks=12, start_week=13)
+    assert float(dis_df.iloc[0]["Median Retail Price"]) == 10.0
+
+
+def test_infer_clean_train_weeks_supports_week_start_date_and_gaps() -> None:
+    from app import _infer_clean_train_weeks
+
+    dates_full = pd.date_range("2024-01-01", periods=20, freq="7D").strftime("%Y-%m-%d").tolist()
+    df_full = pd.DataFrame({
+        "week_start_date": dates_full,
+        "sku_id": ["S1"] * 20,
+        "category": ["C"] * 20,
+        "demand": [10.0] * 20,
+        "unit_price": [10.0] * 20,
+    })
+    assert _infer_clean_train_weeks(df_full, horizon=8) == 12
+
+    dates_gapped = [dates_full[0], dates_full[1], dates_full[5], dates_full[19]]
+    df_gapped = pd.DataFrame({
+        "week_start_date": dates_gapped,
+        "sku_id": ["S1"] * 4,
+        "category": ["C"] * 4,
+        "demand": [10.0] * 4,
+        "unit_price": [10.0] * 4,
+    })
+    assert _infer_clean_train_weeks(df_gapped, horizon=8) == 12
