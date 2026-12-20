@@ -646,7 +646,7 @@ def _commit_rh_week(q_t: np.ndarray, t: int, a_act: dict, moq_mat: np.ndarray, a
     return purchase_t + fixed_t
 
 
-def solve_rolling_horizon_pto(act_data: dict, cluster_series: dict, cluster_exog: dict, fc: dict, train_weeks: int, mip_rel_gap: float = 0.015, time_limit: float = 10.0, strict_future_exog: bool = True, price_col_idx: dict[str, int | None] | None = None, warehouse_buffer_pct: float = 0.05, exog_mask_col_idx: dict[str, tuple[int, ...]] | None = None) -> dict:
+def solve_rolling_horizon_pto(act_data: dict, cluster_series: dict, cluster_exog: dict, fc: dict, train_weeks: int, mip_rel_gap: float = 0.015, time_limit: float = 10.0, strict_future_exog: bool = True, price_col_idx: dict[str, int | None] | None = None, warehouse_buffer_pct: float = 0.15, exog_mask_col_idx: dict[str, tuple[int, ...]] | None = None) -> dict:
     a_act = extract_arrays(act_data)
     S, N, T = a_act["S"], a_act["N"], a_act["T"]
     min_lead = min(a_act["leads"])

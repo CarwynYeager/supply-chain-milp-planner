@@ -559,7 +559,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 38,20724,Bags & Accessories,0.89,87,0,0
 39,20724,Bags & Accessories,1.12,542,0,0
 40,20724,Bags & Accessories,0.88,202,0,0
-41,20724,Bags & Accessories,0.78,480,1,0
+41,20724,Bags & Accessories,0.78,481,1,0
 42,20724,Bags & Accessories,1.12,239,0,0
 43,20724,Bags & Accessories,1.01,505,0,0
 44,20724,Bags & Accessories,1.21,236,0,0
@@ -602,7 +602,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 81,20724,Bags & Accessories,0.85,358,1,0
 82,20724,Bags & Accessories,0.94,598,0,0
 83,20724,Bags & Accessories,1.45,245,0,0
-84,20724,Bags & Accessories,1.23,126,0,0
+84,20724,Bags & Accessories,1.2,136,0,0
 85,20724,Bags & Accessories,0.94,339,0,0
 86,20724,Bags & Accessories,0.95,285,0,0
 87,20724,Bags & Accessories,1.02,505,0,0
@@ -611,7 +611,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 90,20724,Bags & Accessories,1.17,561,0,0
 91,20724,Bags & Accessories,1.41,119,0,0
 92,20724,Bags & Accessories,1.09,561,0,0
-93,20724,Bags & Accessories,1.15,323,0,0
+93,20724,Bags & Accessories,1.15,313,0,0
 94,20724,Bags & Accessories,1.0,610,0,0
 95,20724,Bags & Accessories,1.12,235,0,0
 96,20724,Bags & Accessories,1.4,322,0,0
@@ -619,7 +619,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 98,20724,Bags & Accessories,1.17,447,0,0
 99,20724,Bags & Accessories,1.24,276,0,0
 100,20724,Bags & Accessories,1.66,260,0,0
-101,20724,Bags & Accessories,1.13,552,0,0
+101,20724,Bags & Accessories,1.13,551,0,0
 102,20724,Bags & Accessories,1.57,455,0,0
 103,20724,Bags & Accessories,1.36,735,0,1
 104,20724,Bags & Accessories,1.9,550,0,1
@@ -711,14 +711,14 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 86,20725,Bags & Accessories,1.85,385,0,0
 87,20725,Bags & Accessories,1.79,601,0,0
 88,20725,Bags & Accessories,1.87,719,0,0
-89,20725,Bags & Accessories,1.87,423,0,0
+89,20725,Bags & Accessories,1.86,433,0,0
 90,20725,Bags & Accessories,1.94,340,0,0
 91,20725,Bags & Accessories,1.85,200,0,0
 92,20725,Bags & Accessories,1.62,424,0,0
 93,20725,Bags & Accessories,1.65,319,0,0
 94,20725,Bags & Accessories,1.67,471,0,0
 95,20725,Bags & Accessories,1.95,266,0,0
-96,20725,Bags & Accessories,2.5,312,0,0
+96,20725,Bags & Accessories,2.5,302,0,0
 97,20725,Bags & Accessories,1.92,432,0,0
 98,20725,Bags & Accessories,2.04,276,0,0
 99,20725,Bags & Accessories,1.82,314,0,0
@@ -818,8 +818,8 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 89,20726,Bags & Accessories,1.79,341,0,0
 90,20726,Bags & Accessories,2.13,213,0,0
 91,20726,Bags & Accessories,2.16,228,0,0
-92,20726,Bags & Accessories,1.92,134,0,0
-93,20726,Bags & Accessories,1.74,152,0,0
+92,20726,Bags & Accessories,1.91,135,0,0
+93,20726,Bags & Accessories,1.74,151,0,0
 94,20726,Bags & Accessories,1.65,344,0,0
 95,20726,Bags & Accessories,1.88,142,0,0
 96,20726,Bags & Accessories,1.75,183,0,0
@@ -899,9 +899,9 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 66,20727,Bags & Accessories,1.58,185,0,0
 67,20727,Bags & Accessories,1.79,114,0,0
 68,20727,Bags & Accessories,1.76,173,0,0
-69,20727,Bags & Accessories,1.62,437,0,0
+69,20727,Bags & Accessories,1.62,447,0,0
 70,20727,Bags & Accessories,1.65,82,0,0
-71,20727,Bags & Accessories,1.88,146,0,0
+71,20727,Bags & Accessories,1.88,147,0,0
 72,20727,Bags & Accessories,2.13,87,0,0
 73,20727,Bags & Accessories,1.72,144,0,0
 74,20727,Bags & Accessories,1.75,282,0,0
@@ -923,11 +923,11 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 90,20727,Bags & Accessories,1.97,417,0,0
 91,20727,Bags & Accessories,2.8,187,0,0
 92,20727,Bags & Accessories,2.33,277,0,0
-93,20727,Bags & Accessories,1.92,302,0,0
+93,20727,Bags & Accessories,1.92,301,0,0
 94,20727,Bags & Accessories,1.62,407,0,0
 95,20727,Bags & Accessories,1.75,235,0,0
 96,20727,Bags & Accessories,1.92,327,0,0
-97,20727,Bags & Accessories,1.69,337,0,0
+97,20727,Bags & Accessories,1.69,327,0,0
 98,20727,Bags & Accessories,1.9,150,0,0
 99,20727,Bags & Accessories,1.69,96,0,0
 100,20727,Bags & Accessories,1.99,108,0,0
@@ -955,7 +955,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 18,20728,Bags & Accessories,1.65,85,0,0
 19,20728,Bags & Accessories,1.56,234,0,0
 20,20728,Bags & Accessories,1.65,181,0,0
-21,20728,Bags & Accessories,1.61,272,0,0
+21,20728,Bags & Accessories,1.61,273,0,0
 22,20728,Bags & Accessories,1.52,503,1,0
 23,20728,Bags & Accessories,1.68,83,0,0
 24,20728,Bags & Accessories,1.64,192,0,0
@@ -1010,7 +1010,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 73,20728,Bags & Accessories,1.88,112,0,0
 74,20728,Bags & Accessories,1.78,240,0,0
 75,20728,Bags & Accessories,2.03,319,0,0
-76,20728,Bags & Accessories,1.8,266,0,0
+76,20728,Bags & Accessories,1.79,276,0,0
 77,20728,Bags & Accessories,2.42,169,0,0
 78,20728,Bags & Accessories,1.68,207,0,0
 79,20728,Bags & Accessories,2.12,302,0,0
@@ -1028,13 +1028,13 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 91,20728,Bags & Accessories,2.01,190,0,0
 92,20728,Bags & Accessories,1.98,238,0,0
 93,20728,Bags & Accessories,1.94,239,0,0
-94,20728,Bags & Accessories,1.78,251,0,0
+94,20728,Bags & Accessories,1.78,241,0,0
 95,20728,Bags & Accessories,1.73,212,0,0
 96,20728,Bags & Accessories,2.26,166,0,0
 97,20728,Bags & Accessories,2.04,143,0,0
 98,20728,Bags & Accessories,1.8,238,0,0
 99,20728,Bags & Accessories,1.74,163,0,0
-100,20728,Bags & Accessories,2.17,101,0,0
+100,20728,Bags & Accessories,2.17,100,0,0
 101,20728,Bags & Accessories,2.16,161,0,0
 102,20728,Bags & Accessories,2.03,195,0,0
 103,20728,Bags & Accessories,1.57,394,0,1
@@ -1678,7 +1678,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 13,21212,Kitchenware,0.47,1319,1,0
 14,21212,Kitchenware,0.53,569,0,0
 15,21212,Kitchenware,0.48,1302,1,0
-16,21212,Kitchenware,0.5,872,0,0
+16,21212,Kitchenware,0.5,880,0,0
 17,21212,Kitchenware,0.71,559,0,0
 18,21212,Kitchenware,0.44,1724,1,0
 19,21212,Kitchenware,0.46,1060,1,0
@@ -1731,7 +1731,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 66,21212,Kitchenware,0.6,790,0,0
 67,21212,Kitchenware,0.54,1303,0,0
 68,21212,Kitchenware,0.58,527,0,0
-69,21212,Kitchenware,0.69,713,0,0
+69,21212,Kitchenware,0.68,785,0,0
 70,21212,Kitchenware,0.69,645,0,0
 71,21212,Kitchenware,0.71,600,0,0
 72,21212,Kitchenware,0.47,1421,1,0
@@ -1757,8 +1757,8 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 92,21212,Kitchenware,0.54,712,0,0
 93,21212,Kitchenware,0.5,938,0,0
 94,21212,Kitchenware,0.54,974,0,0
-95,21212,Kitchenware,0.63,354,0,0
-96,21212,Kitchenware,0.69,477,0,0
+95,21212,Kitchenware,0.63,282,0,0
+96,21212,Kitchenware,0.69,469,0,0
 97,21212,Kitchenware,0.65,451,0,0
 98,21212,Kitchenware,0.52,507,0,0
 99,21212,Kitchenware,0.5,521,0,0
@@ -2944,7 +2944,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 31,21931,Bags & Accessories,2.06,193,0,0
 32,21931,Bags & Accessories,1.75,410,1,0
 33,21931,Bags & Accessories,1.82,432,0,0
-34,21931,Bags & Accessories,2.02,199,0,0
+34,21931,Bags & Accessories,2.02,200,0,0
 35,21931,Bags & Accessories,1.91,174,0,0
 36,21931,Bags & Accessories,3.09,478,0,0
 37,21931,Bags & Accessories,1.79,509,1,0
@@ -3238,7 +3238,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 13,21977,Kitchenware,0.46,748,1,0
 14,21977,Kitchenware,0.59,237,0,0
 15,21977,Kitchenware,0.48,624,0,0
-16,21977,Kitchenware,0.51,626,0,0
+16,21977,Kitchenware,0.51,630,0,0
 17,21977,Kitchenware,0.57,138,0,0
 18,21977,Kitchenware,0.5,491,0,0
 19,21977,Kitchenware,0.5,601,0,0
@@ -3271,7 +3271,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 46,21977,Kitchenware,0.49,897,0,0
 47,21977,Kitchenware,0.5,473,0,0
 48,21977,Kitchenware,0.49,610,0,0
-49,21977,Kitchenware,0.58,539,0,0
+49,21977,Kitchenware,0.57,563,0,0
 50,21977,Kitchenware,0.47,777,0,0
 51,21977,Kitchenware,0.5,895,0,1
 52,21977,Kitchenware,0.56,623,0,1
@@ -3318,11 +3318,11 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 93,21977,Kitchenware,0.45,790,1,0
 94,21977,Kitchenware,0.51,402,0,0
 95,21977,Kitchenware,0.57,213,0,0
-96,21977,Kitchenware,0.46,877,1,0
+96,21977,Kitchenware,0.46,873,1,0
 97,21977,Kitchenware,0.56,270,0,0
 98,21977,Kitchenware,0.57,118,0,0
 99,21977,Kitchenware,0.57,98,0,0
-100,21977,Kitchenware,0.57,158,0,0
+100,21977,Kitchenware,0.57,134,0,0
 101,21977,Kitchenware,0.51,303,0,0
 102,21977,Kitchenware,0.49,415,0,0
 103,21977,Kitchenware,0.57,392,0,1
@@ -3743,110 +3743,110 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 102,22090,Stationery/Party,2.84,83,0,0
 103,22090,Stationery/Party,3.27,69,0,1
 104,22090,Stationery/Party,3.17,60,0,1
-1,22147,?,1.46,136,0,0
-2,22147,?,1.39,220,0,1
-3,22147,?,1.9,31,0,1
-4,22147,?,1.45,0,0,1
-5,22147,?,1.3,106,1,0
-6,22147,?,1.43,55,0,0
-7,22147,?,1.36,139,0,0
-8,22147,?,1.41,145,0,0
-9,22147,?,1.45,146,0,0
-10,22147,?,1.5,117,0,0
-11,22147,?,1.37,192,0,0
-12,22147,?,1.37,177,0,0
-13,22147,?,1.42,96,0,0
-14,22147,?,1.35,343,0,0
-15,22147,?,1.45,102,0,0
-16,22147,?,1.28,590,1,0
-17,22147,?,1.5,41,0,0
-18,22147,?,1.34,128,0,0
-19,22147,?,1.45,107,0,0
-20,22147,?,1.31,73,0,0
-21,22147,?,1.45,54,0,0
-22,22147,?,1.49,52,0,0
-23,22147,?,1.45,60,0,0
-24,22147,?,1.45,68,0,0
-25,22147,?,1.8,37,0,0
-26,22147,?,1.45,41,0,0
-27,22147,?,1.45,33,0,0
-28,22147,?,1.37,96,0,0
-29,22147,?,1.59,28,0,0
-30,22147,?,1.37,97,0,0
-31,22147,?,1.45,11,0,0
-32,22147,?,1.55,19,0,0
-33,22147,?,1.45,22,0,0
-34,22147,?,1.38,116,0,0
-35,22147,?,1.37,100,0,0
-36,22147,?,1.51,97,0,0
-37,22147,?,1.29,131,1,0
-38,22147,?,1.45,74,0,0
-39,22147,?,1.32,121,0,0
-40,22147,?,1.45,65,0,0
-41,22147,?,1.45,61,0,0
-42,22147,?,1.39,130,0,0
-43,22147,?,1.46,149,0,0
-44,22147,?,1.39,329,0,0
-45,22147,?,1.41,145,0,0
-46,22147,?,1.49,73,0,0
-47,22147,?,1.4,104,0,0
-48,22147,?,1.48,177,0,0
-49,22147,?,1.38,455,0,0
-50,22147,?,1.47,145,0,0
-51,22147,?,1.5,243,0,1
-52,22147,?,1.5,247,0,1
-53,22147,?,1.66,218,0,0
-54,22147,?,1.61,118,0,1
-55,22147,?,1.57,16,0,1
-56,22147,?,1.45,0,0,1
-57,22147,?,1.45,7,0,0
-58,22147,?,1.48,55,0,0
-59,22147,?,1.51,29,0,0
-60,22147,?,1.45,40,0,0
-61,22147,?,1.67,37,0,0
-62,22147,?,1.45,63,0,0
-63,22147,?,1.5,80,0,0
-64,22147,?,1.45,63,0,0
-65,22147,?,1.46,127,0,0
-66,22147,?,1.45,63,0,0
-67,22147,?,1.51,45,0,0
-68,22147,?,1.37,98,0,0
-69,22147,?,1.45,68,0,0
-70,22147,?,1.45,61,0,0
-71,22147,?,1.45,98,0,0
-72,22147,?,1.45,32,0,0
-73,22147,?,1.33,67,0,0
-74,22147,?,1.48,63,0,0
-75,22147,?,1.51,48,0,0
-76,22147,?,1.45,137,0,0
-77,22147,?,1.51,48,0,0
-78,22147,?,1.57,48,0,0
-79,22147,?,1.47,101,0,0
-80,22147,?,1.3,158,1,0
-81,22147,?,1.45,43,0,0
-82,22147,?,1.36,92,0,0
-83,22147,?,1.45,28,0,0
-84,22147,?,1.45,5,0,0
-85,22147,?,1.48,57,0,0
-86,22147,?,1.42,93,0,0
-87,22147,?,1.47,79,0,0
-88,22147,?,1.43,108,0,0
-89,22147,?,1.26,505,1,0
-90,22147,?,1.45,72,0,0
-91,22147,?,1.4,87,0,0
-92,22147,?,1.45,128,0,0
-93,22147,?,1.45,113,0,0
-94,22147,?,1.41,174,0,0
-95,22147,?,1.39,135,0,0
-96,22147,?,1.43,268,0,0
-97,22147,?,1.28,1072,1,0
-98,22147,?,1.59,63,0,0
-99,22147,?,1.68,16,0,0
-100,22147,?,2.37,4,0,0
-101,22147,?,3.71,2,0,0
-102,22147,?,1.25,70,1,0
-103,22147,?,1.45,0,0,1
-104,22147,?,1.45,33,0,1
+1,22147,Seasonal/Gifts,1.46,136,0,0
+2,22147,Seasonal/Gifts,1.39,220,0,1
+3,22147,Seasonal/Gifts,1.9,31,0,1
+4,22147,Seasonal/Gifts,1.45,0,0,1
+5,22147,Seasonal/Gifts,1.3,106,1,0
+6,22147,Seasonal/Gifts,1.43,55,0,0
+7,22147,Seasonal/Gifts,1.36,139,0,0
+8,22147,Seasonal/Gifts,1.41,145,0,0
+9,22147,Seasonal/Gifts,1.45,146,0,0
+10,22147,Seasonal/Gifts,1.5,117,0,0
+11,22147,Seasonal/Gifts,1.37,192,0,0
+12,22147,Seasonal/Gifts,1.37,177,0,0
+13,22147,Seasonal/Gifts,1.42,96,0,0
+14,22147,Seasonal/Gifts,1.35,343,0,0
+15,22147,Seasonal/Gifts,1.45,102,0,0
+16,22147,Seasonal/Gifts,1.28,590,1,0
+17,22147,Seasonal/Gifts,1.5,41,0,0
+18,22147,Seasonal/Gifts,1.34,128,0,0
+19,22147,Seasonal/Gifts,1.45,107,0,0
+20,22147,Seasonal/Gifts,1.31,73,0,0
+21,22147,Seasonal/Gifts,1.45,54,0,0
+22,22147,Seasonal/Gifts,1.49,52,0,0
+23,22147,Seasonal/Gifts,1.45,60,0,0
+24,22147,Seasonal/Gifts,1.45,68,0,0
+25,22147,Seasonal/Gifts,1.8,37,0,0
+26,22147,Seasonal/Gifts,1.45,41,0,0
+27,22147,Seasonal/Gifts,1.45,33,0,0
+28,22147,Seasonal/Gifts,1.37,96,0,0
+29,22147,Seasonal/Gifts,1.59,28,0,0
+30,22147,Seasonal/Gifts,1.37,97,0,0
+31,22147,Seasonal/Gifts,1.45,11,0,0
+32,22147,Seasonal/Gifts,1.55,19,0,0
+33,22147,Seasonal/Gifts,1.45,22,0,0
+34,22147,Seasonal/Gifts,1.38,116,0,0
+35,22147,Seasonal/Gifts,1.37,100,0,0
+36,22147,Seasonal/Gifts,1.51,97,0,0
+37,22147,Seasonal/Gifts,1.29,131,1,0
+38,22147,Seasonal/Gifts,1.45,74,0,0
+39,22147,Seasonal/Gifts,1.32,121,0,0
+40,22147,Seasonal/Gifts,1.45,65,0,0
+41,22147,Seasonal/Gifts,1.45,61,0,0
+42,22147,Seasonal/Gifts,1.39,130,0,0
+43,22147,Seasonal/Gifts,1.46,149,0,0
+44,22147,Seasonal/Gifts,1.39,329,0,0
+45,22147,Seasonal/Gifts,1.41,145,0,0
+46,22147,Seasonal/Gifts,1.49,73,0,0
+47,22147,Seasonal/Gifts,1.4,104,0,0
+48,22147,Seasonal/Gifts,1.48,177,0,0
+49,22147,Seasonal/Gifts,1.38,455,0,0
+50,22147,Seasonal/Gifts,1.47,145,0,0
+51,22147,Seasonal/Gifts,1.5,243,0,1
+52,22147,Seasonal/Gifts,1.5,247,0,1
+53,22147,Seasonal/Gifts,1.66,218,0,0
+54,22147,Seasonal/Gifts,1.61,118,0,1
+55,22147,Seasonal/Gifts,1.57,16,0,1
+56,22147,Seasonal/Gifts,1.45,0,0,1
+57,22147,Seasonal/Gifts,1.45,7,0,0
+58,22147,Seasonal/Gifts,1.48,55,0,0
+59,22147,Seasonal/Gifts,1.51,29,0,0
+60,22147,Seasonal/Gifts,1.45,40,0,0
+61,22147,Seasonal/Gifts,1.67,37,0,0
+62,22147,Seasonal/Gifts,1.45,63,0,0
+63,22147,Seasonal/Gifts,1.5,80,0,0
+64,22147,Seasonal/Gifts,1.45,63,0,0
+65,22147,Seasonal/Gifts,1.46,127,0,0
+66,22147,Seasonal/Gifts,1.45,63,0,0
+67,22147,Seasonal/Gifts,1.51,45,0,0
+68,22147,Seasonal/Gifts,1.37,98,0,0
+69,22147,Seasonal/Gifts,1.45,68,0,0
+70,22147,Seasonal/Gifts,1.45,61,0,0
+71,22147,Seasonal/Gifts,1.45,98,0,0
+72,22147,Seasonal/Gifts,1.45,32,0,0
+73,22147,Seasonal/Gifts,1.33,67,0,0
+74,22147,Seasonal/Gifts,1.48,63,0,0
+75,22147,Seasonal/Gifts,1.51,48,0,0
+76,22147,Seasonal/Gifts,1.45,137,0,0
+77,22147,Seasonal/Gifts,1.51,48,0,0
+78,22147,Seasonal/Gifts,1.57,48,0,0
+79,22147,Seasonal/Gifts,1.47,101,0,0
+80,22147,Seasonal/Gifts,1.3,158,1,0
+81,22147,Seasonal/Gifts,1.45,43,0,0
+82,22147,Seasonal/Gifts,1.36,92,0,0
+83,22147,Seasonal/Gifts,1.45,28,0,0
+84,22147,Seasonal/Gifts,1.45,5,0,0
+85,22147,Seasonal/Gifts,1.48,57,0,0
+86,22147,Seasonal/Gifts,1.42,93,0,0
+87,22147,Seasonal/Gifts,1.47,79,0,0
+88,22147,Seasonal/Gifts,1.43,108,0,0
+89,22147,Seasonal/Gifts,1.26,505,1,0
+90,22147,Seasonal/Gifts,1.45,72,0,0
+91,22147,Seasonal/Gifts,1.4,87,0,0
+92,22147,Seasonal/Gifts,1.45,128,0,0
+93,22147,Seasonal/Gifts,1.45,113,0,0
+94,22147,Seasonal/Gifts,1.41,174,0,0
+95,22147,Seasonal/Gifts,1.39,135,0,0
+96,22147,Seasonal/Gifts,1.43,268,0,0
+97,22147,Seasonal/Gifts,1.28,1072,1,0
+98,22147,Seasonal/Gifts,1.59,63,0,0
+99,22147,Seasonal/Gifts,1.68,16,0,0
+100,22147,Seasonal/Gifts,2.37,4,0,0
+101,22147,Seasonal/Gifts,3.71,2,0,0
+102,22147,Seasonal/Gifts,1.25,70,1,0
+103,22147,Seasonal/Gifts,1.45,0,0,1
+104,22147,Seasonal/Gifts,1.45,33,0,1
 1,22149,Seasonal/Gifts,2.13,154,0,0
 2,22149,Seasonal/Gifts,2.43,135,0,1
 3,22149,Seasonal/Gifts,3.04,7,0,1
@@ -4120,7 +4120,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 63,22178,Lighting/Candles,1.27,133,0,0
 64,22178,Lighting/Candles,1.13,510,0,0
 65,22178,Lighting/Candles,1.59,406,0,0
-66,22178,Lighting/Candles,1.29,281,0,0
+66,22178,Lighting/Candles,1.29,287,0,0
 67,22178,Lighting/Candles,1.33,642,0,0
 68,22178,Lighting/Candles,1.31,526,0,0
 69,22178,Lighting/Candles,1.43,940,0,0
@@ -4146,16 +4146,16 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 89,22178,Lighting/Candles,1.19,318,0,0
 90,22178,Lighting/Candles,1.21,456,0,0
 91,22178,Lighting/Candles,1.39,493,0,0
-92,22178,Lighting/Candles,1.89,218,0,0
+92,22178,Lighting/Candles,1.89,230,0,0
 93,22178,Lighting/Candles,1.85,242,0,0
-94,22178,Lighting/Candles,1.84,280,0,0
+94,22178,Lighting/Candles,1.84,268,0,0
 95,22178,Lighting/Candles,1.98,90,0,0
 96,22178,Lighting/Candles,1.21,1483,0,0
 97,22178,Lighting/Candles,1.87,303,0,0
 98,22178,Lighting/Candles,1.87,211,0,0
 99,22178,Lighting/Candles,1.12,1245,1,0
 100,22178,Lighting/Candles,1.82,357,0,0
-101,22178,Lighting/Candles,1.9,288,0,0
+101,22178,Lighting/Candles,1.9,282,0,0
 102,22178,Lighting/Candles,1.85,449,0,0
 103,22178,Lighting/Candles,1.48,370,0,1
 104,22178,Lighting/Candles,1.92,755,0,1
@@ -4654,7 +4654,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 77,22356,Bags & Accessories,0.94,164,0,0
 78,22356,Bags & Accessories,1.08,17,0,0
 79,22356,Bags & Accessories,0.83,259,1,0
-80,22356,Bags & Accessories,0.91,259,0,0
+80,22356,Bags & Accessories,0.91,279,0,0
 81,22356,Bags & Accessories,0.85,231,1,0
 82,22356,Bags & Accessories,1.08,185,0,0
 83,22356,Bags & Accessories,1.35,160,0,0
@@ -4666,15 +4666,15 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 89,22356,Bags & Accessories,1.16,118,0,0
 90,22356,Bags & Accessories,1.18,262,0,0
 91,22356,Bags & Accessories,1.64,83,0,0
-92,22356,Bags & Accessories,1.25,152,0,0
-93,22356,Bags & Accessories,1.12,219,0,0
+92,22356,Bags & Accessories,1.24,153,0,0
+93,22356,Bags & Accessories,1.12,199,0,0
 94,22356,Bags & Accessories,1.32,195,0,0
 95,22356,Bags & Accessories,1.11,112,0,0
 96,22356,Bags & Accessories,1.59,119,0,0
 97,22356,Bags & Accessories,1.51,137,0,0
 98,22356,Bags & Accessories,1.77,114,0,0
 99,22356,Bags & Accessories,1.07,127,0,0
-100,22356,Bags & Accessories,1.35,230,0,0
+100,22356,Bags & Accessories,1.35,229,0,0
 101,22356,Bags & Accessories,1.07,364,0,0
 102,22356,Bags & Accessories,1.17,227,0,0
 103,22356,Bags & Accessories,1.08,490,0,1
@@ -4767,7 +4767,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 86,82580,Home Decor,0.62,39,0,0
 87,82580,Home Decor,0.58,46,0,0
 88,82580,Home Decor,0.73,42,0,0
-89,82580,Home Decor,0.59,116,0,0
+89,82580,Home Decor,0.58,141,0,0
 90,82580,Home Decor,0.44,293,1,0
 91,82580,Home Decor,0.63,75,0,0
 92,82580,Home Decor,0.58,247,0,0
@@ -4780,7 +4780,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 99,82580,Home Decor,0.59,135,0,0
 100,82580,Home Decor,0.69,86,0,0
 101,82580,Home Decor,0.63,46,0,0
-102,82580,Home Decor,0.89,135,0,0
+102,82580,Home Decor,0.89,110,0,0
 103,82580,Home Decor,0.64,97,0,1
 104,82580,Home Decor,0.7,190,0,1
 1,82600,Home Decor,2.01,179,0,0
@@ -5057,7 +5057,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 64,84380,Kitchenware,1.69,120,0,0
 65,84380,Kitchenware,1.25,56,0,0
 66,84380,Kitchenware,1.68,96,0,0
-67,84380,Kitchenware,1.55,92,0,0
+67,84380,Kitchenware,1.55,93,0,0
 68,84380,Kitchenware,1.38,129,0,0
 69,84380,Kitchenware,1.2,232,0,0
 70,84380,Kitchenware,1.27,97,0,0
@@ -5074,7 +5074,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 81,84380,Kitchenware,1.34,105,0,0
 82,84380,Kitchenware,1.16,216,1,0
 83,84380,Kitchenware,1.39,79,0,0
-84,84380,Kitchenware,1.4,74,0,0
+84,84380,Kitchenware,1.36,98,0,0
 85,84380,Kitchenware,1.48,73,0,0
 86,84380,Kitchenware,1.28,38,0,0
 87,84380,Kitchenware,1.28,77,0,0
@@ -5086,11 +5086,11 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 93,84380,Kitchenware,1.5,21,0,0
 94,84380,Kitchenware,1.39,64,0,0
 95,84380,Kitchenware,1.49,73,0,0
-96,84380,Kitchenware,1.36,256,0,0
+96,84380,Kitchenware,1.36,255,0,0
 97,84380,Kitchenware,1.46,87,0,0
 98,84380,Kitchenware,1.36,311,0,0
 99,84380,Kitchenware,1.48,70,0,0
-100,84380,Kitchenware,1.55,84,0,0
+100,84380,Kitchenware,1.55,60,0,0
 101,84380,Kitchenware,1.6,106,0,0
 102,84380,Kitchenware,1.62,81,0,0
 103,84380,Kitchenware,1.5,208,0,1
@@ -5780,7 +5780,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 59,84991,Kitchenware,0.45,274,1,0
 60,84991,Kitchenware,0.58,172,0,0
 61,84991,Kitchenware,0.55,385,0,0
-62,84991,Kitchenware,0.68,59,0,0
+62,84991,Kitchenware,0.64,83,0,0
 63,84991,Kitchenware,0.51,259,0,0
 64,84991,Kitchenware,0.6,194,0,0
 65,84991,Kitchenware,0.56,134,0,0
@@ -5813,7 +5813,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 92,84991,Kitchenware,0.45,905,1,0
 93,84991,Kitchenware,0.45,706,1,0
 94,84991,Kitchenware,0.48,404,0,0
-95,84991,Kitchenware,0.56,220,0,0
+95,84991,Kitchenware,0.56,196,0,0
 96,84991,Kitchenware,0.57,157,0,0
 97,84991,Kitchenware,0.58,145,0,0
 98,84991,Kitchenware,0.44,729,1,0
@@ -5882,7 +5882,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 57,84992,Kitchenware,0.57,237,0,0
 58,84992,Kitchenware,0.5,266,0,0
 59,84992,Kitchenware,0.48,408,0,0
-60,84992,Kitchenware,0.53,390,0,0
+60,84992,Kitchenware,0.53,400,0,0
 61,84992,Kitchenware,0.53,374,0,0
 62,84992,Kitchenware,0.47,172,1,0
 63,84992,Kitchenware,0.59,102,0,0
@@ -5891,7 +5891,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 66,84992,Kitchenware,0.47,369,1,0
 67,84992,Kitchenware,0.43,616,1,0
 68,84992,Kitchenware,0.57,63,0,0
-69,84992,Kitchenware,0.5,297,0,0
+69,84992,Kitchenware,0.51,369,0,0
 70,84992,Kitchenware,0.56,128,0,0
 71,84992,Kitchenware,0.55,79,0,0
 72,84992,Kitchenware,0.43,562,1,0
@@ -5917,8 +5917,8 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 92,84992,Kitchenware,0.48,207,0,0
 93,84992,Kitchenware,0.43,655,1,0
 94,84992,Kitchenware,0.5,360,0,0
-95,84992,Kitchenware,0.58,135,0,0
-96,84992,Kitchenware,0.56,209,0,0
+95,84992,Kitchenware,0.58,63,0,0
+96,84992,Kitchenware,0.56,199,0,0
 97,84992,Kitchenware,0.56,105,0,0
 98,84992,Kitchenware,0.48,204,0,0
 99,84992,Kitchenware,0.44,275,1,0
@@ -6010,18 +6010,18 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 81,85099B,Bags & Accessories,1.93,841,0,0
 82,85099B,Bags & Accessories,1.92,814,0,0
 83,85099B,Bags & Accessories,1.97,1362,0,0
-84,85099B,Bags & Accessories,2.01,421,0,0
+84,85099B,Bags & Accessories,2.01,431,0,0
 85,85099B,Bags & Accessories,1.98,732,0,0
-86,85099B,Bags & Accessories,2.11,440,0,0
-87,85099B,Bags & Accessories,1.89,939,0,0
+86,85099B,Bags & Accessories,2.05,540,0,0
+87,85099B,Bags & Accessories,1.89,949,0,0
 88,85099B,Bags & Accessories,2.05,1373,0,0
 89,85099B,Bags & Accessories,1.9,1356,0,0
 90,85099B,Bags & Accessories,1.94,1518,0,0
 91,85099B,Bags & Accessories,2.17,716,0,0
 92,85099B,Bags & Accessories,2.09,552,0,0
-93,85099B,Bags & Accessories,2.11,742,0,0
+93,85099B,Bags & Accessories,2.11,722,0,0
 94,85099B,Bags & Accessories,1.92,1659,0,0
-95,85099B,Bags & Accessories,2.03,929,0,0
+95,85099B,Bags & Accessories,2.03,829,0,0
 96,85099B,Bags & Accessories,1.85,2501,0,0
 97,85099B,Bags & Accessories,2.11,647,0,0
 98,85099B,Bags & Accessories,1.93,1045,0,0
@@ -6107,7 +6107,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 74,85099C,Bags & Accessories,1.99,268,0,0
 75,85099C,Bags & Accessories,2.36,246,0,0
 76,85099C,Bags & Accessories,2.1,302,0,0
-77,85099C,Bags & Accessories,1.86,385,0,0
+77,85099C,Bags & Accessories,1.86,387,0,0
 78,85099C,Bags & Accessories,1.93,210,0,0
 79,85099C,Bags & Accessories,2.0,261,0,0
 80,85099C,Bags & Accessories,1.88,375,0,0
@@ -6126,7 +6126,7 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 93,85099C,Bags & Accessories,2.59,109,0,0
 94,85099C,Bags & Accessories,2.01,440,0,0
 95,85099C,Bags & Accessories,2.07,398,0,0
-96,85099C,Bags & Accessories,1.97,164,0,0
+96,85099C,Bags & Accessories,1.97,162,0,0
 97,85099C,Bags & Accessories,2.22,210,0,0
 98,85099C,Bags & Accessories,2.08,200,0,0
 99,85099C,Bags & Accessories,1.99,391,0,0
@@ -6226,9 +6226,9 @@ week,sku_id,category,unit_price,demand,is_promo,is_holiday
 89,85123A,Lighting/Candles,2.75,296,0,0
 90,85123A,Lighting/Candles,2.65,775,0,0
 91,85123A,Lighting/Candles,2.77,388,0,0
-92,85123A,Lighting/Candles,2.86,437,0,0
+92,85123A,Lighting/Candles,2.86,449,0,0
 93,85123A,Lighting/Candles,2.7,662,0,0
-94,85123A,Lighting/Candles,3.06,709,0,0
+94,85123A,Lighting/Candles,3.06,697,0,0
 95,85123A,Lighting/Candles,2.77,408,0,0
 96,85123A,Lighting/Candles,3.05,163,0,0
 97,85123A,Lighting/Candles,2.77,683,0,0

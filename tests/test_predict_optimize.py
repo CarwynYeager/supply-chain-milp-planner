@@ -321,8 +321,11 @@ def test_audit_retail_history_detects_uci_anomalies() -> None:
     df = pd.read_csv(uci_path)
     warnings = audit_retail_history(df)
     joined = " ".join(warnings)
-    assert "placeholder/missing category" in joined
+    assert "placeholder/missing category" not in joined
     assert "zero-demand week" in joined
+    df_missing_cat = df.copy()
+    df_missing_cat.loc[0, "category"] = "?"
+    assert "placeholder/missing category" in " ".join(audit_retail_history(df_missing_cat))
 
 
 def test_strict_future_exog_and_disaggregation_sum_preservation(pto_uci) -> None:
