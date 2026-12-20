@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from src.baseline import solve_heuristic_baseline
 from src.model import evaluate_plan, load_sc_data, solve_milp, validate_sc_data
@@ -694,3 +695,69 @@ def test_disaggregate_enforce_sku_lot_rules_consolidates_moq_and_pack() -> None:
     assert int(constrained["Allocated Qty"].sum()) <= 50
     assert (constrained["Allocated Qty"] >= 20).all()
     assert (constrained["Allocated Qty"] % 10 == 0).all()
+
+
+def test_disaggregate_cost_to_price_ratio_when_no_csv_unit_cost() -> None:
+    from src.predict_optimize import disaggregate_cluster_orders
+
+    sc = load_sc_data()
+    sc["horizon"] = 2
+    sc["suppliers"] = [sc["suppliers"][0]]
+    sc["suppliers"][0]["price_multiplier"] = 1.0
+    sc["skus"] = [sc["skus"][0]]
+    sc["skus"][0]["base_unit_cost"] = 10.0
+    rows = []
+    for w in range(1, 5):
+        rows.append({"week": w, "sku_id": "S-LOW", "category": "Cat", "demand": 50.0, "unit_price": 2.0})
+        rows.append({"week": w, "sku_id": "S-HIGH", "category": "Cat", "demand": 50.0, "unit_price": 38.0})
+    hist_df = pd.DataFrame(rows)
+    seg = {
+        "sku_features_df": pd.DataFrame([
+            {"sku_id": "S-LOW", "category": "Cat", "cluster_sku": sc["skus"][0]["id"], "mean_demand": 50.0, "unit_price": 2.0},
+            {"sku_id": "S-HIGH", "category": "Cat", "cluster_sku": sc["skus"][0]["id"], "mean_demand": 50.0, "unit_price": 38.0},
+        ]),
+        "cluster_scale_factors": {sc["skus"][0]["id"]: 1.0},
+    }
+    q = np.zeros((1, 1, 2), dtype=float)
+    q[0, 0, 0] = 20.0
+    dis_df = disaggregate_cluster_orders(q, sc, hist_df, seg, train_weeks=4, scale_to_base=False)
+    assert len(dis_df) == 2
+    assert (dis_df["Cost Basis"] == "Estimated (Cluster Cost-to-Price Ratio)").all()
+    assert not dis_df["Margin Warning"].astype(str).str.startswith("Negative Margin").any()
+    assert (dis_df["Margin Warning"] == "Estimated (No CSV unit_cost)").all()
+    low_row = dis_df[dis_df["SKU ID"] == "S-LOW"].iloc[0]
+    high_row = dis_df[dis_df["SKU ID"] == "S-HIGH"].iloc[0]
+    assert float(low_row["Est Unit Cost"]) == pytest.approx(1.0, abs=0.02)
+    assert float(high_row["Est Unit Cost"]) == pytest.approx(19.0, abs=0.02)
+
+
+def test_solve_milp_allow_warehouse_slack_recovers_over_capacity_init() -> None:
+    from src.model import solve_milp
+
+    sc = load_sc_data()
+    sc["horizon"] = 3
+    sc["warehouse_capacity"] = 50.0
+    sc["enforce_peak_receipt_cap"] = True
+    sc["skus"] = [sc["skus"][0]]
+    sc["skus"][0]["volume"] = 1.0
+    sc["skus"][0]["initial_inventory"] = 45.0
+    sc["skus"][0]["in_transit"] = [20.0, 0.0, 0.0]
+    sc["skus"][0]["demand"] = [10.0, 10.0, 10.0]
+    sc["skus"][0]["safety_stock"] = 0.0
+    strict_res = solve_milp(sc, mip_rel_gap=1e-3, use_cache=False, allow_warehouse_slack=False)
+    assert strict_res["success"] is False
+    slack_res = solve_milp(sc, mip_rel_gap=1e-3, use_cache=False, allow_warehouse_slack=True)
+    assert slack_res["success"] is True
+    assert slack_res["warehouse_slack_used"] is True
+    assert slack_res["max_warehouse_slack"] >= 15.0 - 1e-5
+
+
+def test_solve_milp_pack_size_6_tight_reformulation_feasible() -> None:
+    from src.model import solve_milp
+
+    sc = load_sc_data()
+    for sku in sc["skus"]:
+        sku["pack_size"] = 6.0
+    res = solve_milp(sc, mip_rel_gap=0.015, time_limit=10.0, use_cache=False)
+    assert res["success"] is True
+    assert res["pack_ok"] is True

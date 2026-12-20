@@ -467,7 +467,7 @@ def test_prop_disaggregate_cluster_orders_conservation(q_vals, zero_dem, has_uni
         return
     assert (out["Allocated Qty"] >= 1).all()
     assert out["Allocated Qty"].dtype.kind in ("i", "u")
-    expected_basis = "CSV unit_cost" if has_unit_cost else "Cluster Standard Cost"
+    expected_basis = "CSV unit_cost" if has_unit_cost else "Estimated (Cluster Cost-to-Price Ratio)"
     assert (out["Cost Basis"] == expected_basis).all()
     for (_, _, _), grp in out.groupby(["Order Week", "Supplier", "Cluster Group"]):
         assert int(grp["Allocated Qty"].sum()) == int(grp["Cluster Qty"].iloc[0])

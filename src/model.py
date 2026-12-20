@@ -4,13 +4,14 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 
 DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "supply_chain_dataset.json"
 SAFETY_PENALTY_MULT = 3.0
-_SOLVE_CACHE: dict[tuple[str, float, float], dict] = {}
+_SOLVE_CACHE: dict[tuple[str, float, bool], dict] = {}
 _CACHE_LOCK = threading.Lock()
 
 
@@ -39,7 +40,7 @@ def load_sc_data(path: Path = DATA_PATH) -> dict:
         return json.load(f)
 
 
-def validate_sc_data(data: dict, min_horizon: int = 2) -> tuple[bool, str]:
+def validate_sc_data(data: dict, min_horizon: int = 2, allow_init_over_capacity: bool = False) -> tuple[bool, str]:
     if not isinstance(data, dict) or any(k not in data for k in ("horizon", "warehouse_capacity", "suppliers", "skus")):
         return False, "JSON must be an object with horizon, warehouse_capacity, suppliers, and skus."
     if not _is_int(data["horizon"]) or not _is_num(data["warehouse_capacity"]) or int(data["horizon"]) < min_horizon or float(data["warehouse_capacity"]) <= 0:
@@ -92,7 +93,9 @@ def validate_sc_data(data: dict, min_horizon: int = 2) -> tuple[bool, str]:
         if float(sku["backorder_penalty"]) + 1e-9 < (SAFETY_PENALTY_MULT - 1.0) * float(sku["holding_cost"]):
             return False, f"SKU '{kid}' backorder_penalty must be >= {(SAFETY_PENALTY_MULT - 1.0):.1f} * holding_cost to prevent simultaneous inventory/backorder inflation."
         init_vol += float(sku["volume"]) * float(sku["initial_inventory"])
-    return (False, f"Initial inventory volume ({init_vol:.2f}) exceeds warehouse_capacity ({w_cap:.2f}).") if init_vol > w_cap + 1e-6 else (True, "")
+    if not allow_init_over_capacity and init_vol > w_cap + 1e-6:
+        return False, f"Initial inventory volume ({init_vol:.2f}) exceeds warehouse_capacity ({w_cap:.2f})."
+    return True, ""
 
 
 def extract_arrays(data: dict) -> dict:
@@ -278,11 +281,11 @@ def evaluate_plan(data: dict, q: np.ndarray, arrays: dict | None = None) -> dict
     }
 
 
-def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, use_cache: bool = True) -> dict:
-    ok, err = validate_sc_data(data, min_horizon=1)
+def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, use_cache: bool = True, allow_warehouse_slack: bool = False) -> dict:
+    ok, err = validate_sc_data(data, min_horizon=1, allow_init_over_capacity=allow_warehouse_slack)
     if not ok:
         return _fail(-1, f"Invalid input data: {err}", 0.0)
-    key = (json.dumps(data, sort_keys=True, separators=(",", ":")), float(mip_rel_gap)) if use_cache else None
+    key = (json.dumps(data, sort_keys=True, separators=(",", ":")), float(mip_rel_gap), bool(allow_warehouse_slack)) if use_cache else None
     if key is not None:
         with _CACHE_LOCK:
             if key in _SOLVE_CACHE:
@@ -295,22 +298,35 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
     S, N, T, w_max = a["S"], a["N"], a["T"], a["w_max"]
     n_q, n_inv = S * N * T, N * T
     joint_rep = a["joint_replenishment"]
-    pack_skus = [i for i, ps in enumerate(a["pack_sizes"]) if ps > 0.0]
-    pack_idx = {i: idx for idx, i in enumerate(pack_skus)}
+    steps = np.ones(N, dtype=float)
+    is_int_ord = np.full(N, bool(a["integer_orders"]), dtype=bool)
+    for i in range(N):
+        ps = float(a["pack_sizes"][i])
+        if ps > 0.0:
+            if not a["integer_orders"] or abs(ps - round(ps)) <= 1e-9:
+                steps[i] = ps
+                is_int_ord[i] = True
+            else:
+                frac = Fraction(ps).limit_denominator(10000)
+                eff_step = float(frac.numerator)
+                if eff_step > 0.0 and abs(eff_step / ps - round(eff_step / ps)) <= 1e-6:
+                    steps[i] = eff_step
+                    is_int_ord[i] = True
     n_z = (S * T) if joint_rep else 0
-    n_pack = S * len(pack_skus) * T
+    n_wover = T if allow_warehouse_slack else 0
     off_d, off_inv, off_bo, off_ss = n_q, 2 * n_q, 2 * n_q + n_inv, 2 * n_q + 2 * n_inv
     off_z = 2 * n_q + 3 * n_inv
-    off_pack = off_z + n_z
-    n_vars = off_pack + n_pack
+    off_wover = off_z + n_z
+    n_vars = off_wover + n_wover
     c, lb, ub, integrality = np.zeros(n_vars), np.zeros(n_vars), np.full(n_vars, np.inf), np.zeros(n_vars, dtype=int)
     integrality[off_d : off_d + n_q] = 1
-    if a["integer_orders"]:
-        integrality[:n_q] = 1
     if joint_rep:
         integrality[off_z : off_z + n_z] = 1
-    if n_pack > 0:
-        integrality[off_pack : off_pack + n_pack] = 1
+    if allow_warehouse_slack:
+        max_c = max(float(np.max(a["base_costs"] * np.max(a["p_mults"]))), float(np.max(a["b_pens"])), 1.0)
+        pos_vols = a["vols"][a["vols"] > 1e-9]
+        min_v = float(np.min(pos_vols)) if len(pos_vols) > 0 else 1.0
+        c[off_wover : off_wover + T] = max(5.0 * max_c / min_v, 50.0)
     rows, cols, vals, lb_c, ub_c, rid = [], [], [], [], [], 0
 
     def add(cl: list[int], vl: list[float], lo: float, hi: float) -> None:
@@ -333,45 +349,43 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
         for i in range(N):
             uc, moq = a["base_costs"][i] * a["p_mults"][s], a["base_moqs"][i] * a["moq_mults"][s]
             ps = float(a["pack_sizes"][i])
+            step_i = float(steps[i])
             cum_deficit = np.cumsum(a["demands"][i] - a["in_transit"][i]) + a["safeties"][i] + a["init_bo"][i] - a["inits"][i]
             for t in range(T):
-                iq, id_, arr = (s * N + i) * T + t, off_d + (s * N + i) * T + t, t + lead
-                c[iq], c[id_] = uc, a["line_costs"][s] if joint_rep else a["k_costs"][s]
-                ip = off_pack + (s * len(pack_skus) + pack_idx[i]) * T + t if ps > 0.0 else -1
+                ix, id_, arr = (s * N + i) * T + t, off_d + (s * N + i) * T + t, t + lead
+                if is_int_ord[i]:
+                    integrality[ix] = 1
+                c[ix], c[id_] = uc * step_i, a["line_costs"][s] if joint_rep else a["k_costs"][s]
                 if arr >= T:
-                    ub[iq] = ub[id_] = 0.0
-                    if ip >= 0:
-                        ub[ip] = 0.0
+                    ub[ix] = ub[id_] = 0.0
                 else:
                     cap_t = a["caps"][s, t]
                     net_req = max(0.0, float(np.max(cum_deficit[arr:])))
                     raw_m = max(net_req, float(np.sum(a["demands"][i, arr:]) + a["safeties"][i] + a["init_bo"][i]), moq)
                     if ps > 0.0:
-                        raw_m = float(np.ceil(raw_m / ps - 1e-9) * ps) if raw_m > 0.0 else 0.0
-                        max_cap = float(np.floor(cap_t / ps + 1e-9) * ps)
+                        raw_m = float(np.ceil(raw_m / step_i - 1e-9) * step_i) if raw_m > 0.0 else 0.0
+                        max_cap = float(np.floor(cap_t / step_i + 1e-9) * step_i)
                         big_m = min(max_cap, raw_m)
                     else:
                         big_m = min(cap_t, raw_m)
-                    if a["enforce_peak_receipt_cap"] and a["vols"][i] > 1e-12:
+                    if not allow_warehouse_slack and a["enforce_peak_receipt_cap"] and a["vols"][i] > 1e-12:
                         wh_cap = w_max / float(a["vols"][i])
                         if ps > 0.0:
-                            wh_cap = float(np.floor(wh_cap / ps + 1e-9) * ps)
+                            wh_cap = float(np.floor(wh_cap / step_i + 1e-9) * step_i)
                         big_m = min(big_m, wh_cap)
-                    if big_m < moq - 1e-9 or cap_t < moq - 1e-9:
-                        ub[iq] = ub[id_] = 0.0
-                        if ip >= 0:
-                            ub[ip] = 0.0
+                    moq_u = float(np.ceil(moq / step_i - 1e-9)) if (ps > 0.0 and moq > 1e-12) else (moq / step_i)
+                    big_m_u = float(np.floor(big_m / step_i + 1e-9)) if (ps > 0.0 or a["integer_orders"]) else (big_m / step_i)
+                    if big_m_u < moq_u - 1e-9 or cap_t < moq - 1e-9 or big_m_u <= 1e-12:
+                        ub[ix] = ub[id_] = 0.0
                     else:
-                        ub[iq], ub[id_] = big_m, 1.0
-                        add([id_, iq], [moq, -1.0], -np.inf, 0.0)
-                        add([iq, id_], [1.0, -big_m], -np.inf, 0.0)
+                        ub[ix], ub[id_] = big_m_u, 1.0
+                        add([id_, ix], [moq_u, -1.0], -np.inf, 0.0)
+                        add([ix, id_], [1.0, -big_m_u], -np.inf, 0.0)
                         if joint_rep:
                             add([id_, off_z + s * T + t], [1.0, -1.0], -np.inf, 0.0)
-                        if ip >= 0:
-                            ub[ip] = float(np.floor(big_m / ps + 1e-9))
-                            add([iq, ip], [1.0, -ps], 0.0, 0.0)
 
     for i in range(N):
+        step_i = float(steps[i])
         for t in range(T):
             ii, ib, iss = off_inv + i * T + t, off_bo + i * T + t, off_ss + i * T + t
             c[ii], c[ib], c[iss] = a["h_costs"][i], a["b_pens"][i], SAFETY_PENALTY_MULT * a["h_costs"][i]
@@ -386,20 +400,25 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
             for s, lead in enumerate(a["leads"]):
                 if t - lead >= 0:
                     rc.append((s * N + i) * T + (t - lead))
-                    rv.append(-1.0)
+                    rv.append(-step_i)
             add(rc, rv, rhs, rhs)
             add([ii, iss], [1.0, 1.0], a["safeties"][i], np.inf)
 
     vols = a["vols"].tolist()
     for t in range(T):
-        add([off_inv + i * T + t for i in range(N)], vols, -np.inf, w_max)
+        if allow_warehouse_slack:
+            add([off_inv + i * T + t for i in range(N)] + [off_wover + t], vols + [-1.0], -np.inf, w_max)
+        else:
+            add([off_inv + i * T + t for i in range(N)], vols, -np.inf, w_max)
     if a["enforce_peak_receipt_cap"]:
         for t in range(T):
             if t == 0:
                 fixed_vol = float(np.dot(a["vols"], np.maximum(0.0, a["inits"]) + a["in_transit"][:, 0]))
                 cl_0 = [(s * N + i) * T for s, lead in enumerate(a["leads"]) if lead == 0 for i in range(N)]
-                vl_0 = [vols[i] for s, lead in enumerate(a["leads"]) if lead == 0 for i in range(N)]
-                if cl_0:
+                vl_0 = [vols[i] * float(steps[i]) for s, lead in enumerate(a["leads"]) if lead == 0 for i in range(N)]
+                if allow_warehouse_slack:
+                    add(cl_0 + [off_wover], vl_0 + [-1.0], -np.inf, w_max - fixed_vol)
+                elif cl_0:
                     add(cl_0, vl_0, -np.inf, w_max - fixed_vol)
                 elif fixed_vol > w_max + 1e-6:
                     return _fail(-1, "Initial inventory plus week-1 in-transit receipts exceed warehouse_capacity.", time.perf_counter() - t0)
@@ -410,11 +429,15 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
                 for s, lead in enumerate(a["leads"]):
                     if t - lead >= 0:
                         cl_t.extend([(s * N + i) * T + (t - lead) for i in range(N)])
-                        vl_t.extend(vols)
+                        vl_t.extend([vols[i] * float(steps[i]) for i in range(N)])
+                if allow_warehouse_slack:
+                    cl_t.append(off_wover + t)
+                    vl_t.append(-1.0)
                 add(cl_t, vl_t, -np.inf, w_max - fixed_vol)
+    step_list = [float(steps[i]) for i in range(N)]
     for s in range(S):
         for t in range(T):
-            add([(s * N + i) * T + t for i in range(N)], [1.0] * N, -np.inf, a["caps"][s, t])
+            add([(s * N + i) * T + t for i in range(N)], step_list, -np.inf, a["caps"][s, t])
 
     if a["weekly_budget"] is not None or a["total_budget"] is not None:
         all_cols, all_vals = [], []
@@ -426,7 +449,7 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
                     w_vals.append(float(a["k_costs"][s]))
                 for i in range(N):
                     w_cols.append((s * N + i) * T + t)
-                    w_vals.append(float(a["base_costs"][i] * a["p_mults"][s]))
+                    w_vals.append(float(a["base_costs"][i] * a["p_mults"][s] * steps[i]))
                     w_cols.append(off_d + (s * N + i) * T + t)
                     w_vals.append(float(a["line_costs"][s] if joint_rep else a["k_costs"][s]))
             if a["weekly_budget"] is not None:
@@ -442,22 +465,25 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
         if tot_dem > 1e-9:
             add([off_bo + i * T + t for i in range(N) for t in range(T)], [1.0] * n_inv, -np.inf, (1.0 - a["min_fill_rate"]) * tot_dem)
 
-    res = milp(c=c, integrality=integrality, bounds=Bounds(lb, ub), constraints=LinearConstraint(csc_matrix((vals, (rows, cols)), shape=(rid, n_vars)), np.array(lb_c), np.array(ub_c)), options={"mip_rel_gap": mip_rel_gap, "time_limit": time_limit})
+    eff_gap = min(float(mip_rel_gap), 1e-3) if allow_warehouse_slack else float(mip_rel_gap)
+    res = milp(c=c, integrality=integrality, bounds=Bounds(lb, ub), constraints=LinearConstraint(csc_matrix((vals, (rows, cols)), shape=(rid, n_vars)), np.array(lb_c), np.array(ub_c)), options={"mip_rel_gap": eff_gap, "time_limit": time_limit})
     dt = time.perf_counter() - t0
     if res.x is None:
         return _fail(int(res.status), str(res.message), dt)
-    q_raw = res.x[:n_q].reshape((S, N, T))
+    q_raw = res.x[:n_q].reshape((S, N, T)) * steps[None, :, None]
     d_raw = res.x[off_d : off_d + n_q].reshape((S, N, T))
     order_eps = _order_eps(q_raw, a["moq_mults"][:, None] * a["base_moqs"][None, :])
     m = evaluate_plan(data, np.where((d_raw > 0.5) & (q_raw > order_eps), q_raw, 0.0), arrays=a)
-    if not is_plan_feasible(m):
+    feasible_ok = (m["supplier_cap_ok"] and m["moq_ok"] and m["end_inv_ok"] and m["budget_ok"] and m["pack_ok"] and m["fill_rate_ok"]) if allow_warehouse_slack else is_plan_feasible(m)
+    if not feasible_ok:
         return _fail(int(res.status), f"Solution violated operational constraints: {res.message}", dt)
+    w_over_vals = res.x[off_wover : off_wover + T] if allow_warehouse_slack else np.zeros(T)
     dual_bound = getattr(res, "mip_dual_bound", None)
     if dual_bound is not None and np.isfinite(float(dual_bound)) and np.isfinite(float(res.fun)):
         achieved_gap = float(abs(float(res.fun) - float(dual_bound)) / max(1.0, abs(float(res.fun))))
     else:
         achieved_gap = None
-    out = {"success": True, "optimal": bool(res.success), "status": int(res.status), "message": str(res.message), "objective": float(res.fun), "achieved_gap": achieved_gap, "solve_time_sec": float(dt), **m}
+    out = {"success": True, "optimal": bool(res.success), "status": int(res.status), "message": str(res.message), "objective": float(res.fun), "achieved_gap": achieved_gap, "solve_time_sec": float(dt), "warehouse_slack_used": bool(np.any(w_over_vals > 1e-5)), "max_warehouse_slack": float(np.max(w_over_vals)) if len(w_over_vals) > 0 else 0.0, **m}
     if key is not None and out["optimal"]:
         with _CACHE_LOCK:
             if len(_SOLVE_CACHE) >= 256:
