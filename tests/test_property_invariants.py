@@ -1024,3 +1024,140 @@ def test_prop_validate_retail_history_category_na_and_stripped_sku_count(min_sku
         "demand": 5.0,
     }])
     assert validate_retail_history(df_pad, min_skus=min_skus, min_weeks=2)[0] is False
+
+
+@settings(max_examples=12, deadline=None)
+@given(
+    pack_size=st.sampled_from([None, 0.5, 1.5, 2.5, 4.0, 6.0]),
+    joint_rep=st.booleans(),
+    moq_base=st.sampled_from([0.0, 5.0, 12.0]),
+)
+def test_prop_pack_size_substitution_and_integer_orders_monotonicity(
+    pack_size: float | None,
+    joint_rep: bool,
+    moq_base: float,
+) -> None:
+    data_cont = _two_by_two_data(
+        horizon=4,
+        joint_replenishment=joint_rep,
+        integer_orders=False,
+        pack_size=pack_size,
+        w_max=600.0,
+    )
+    for sku in data_cont["skus"]:
+        sku["base_moq"] = moq_base
+    data_int = copy.deepcopy(data_cont)
+    data_int["integer_orders"] = True
+    r_cont = solve_milp(data_cont, mip_rel_gap=1e-4, use_cache=False)
+    r_int = solve_milp(data_int, mip_rel_gap=1e-4, use_cache=False)
+    for d, r, int_flag in ((data_cont, r_cont, False), (data_int, r_int, True)):
+        if r["success"]:
+            assert r["pack_ok"]
+            assert r["moq_ok"]
+            assert r["warehouse_ok"]
+            assert r["supplier_cap_ok"]
+            assert evaluate_plan(d, r["q"])["total_cost"] == pytest.approx(r["total_cost"], abs=1e-5)
+            for val in r["q"].ravel():
+                if val > 1e-6:
+                    if pack_size is not None:
+                        assert abs(val / pack_size - round(val / pack_size)) <= 1e-5
+                    if int_flag:
+                        assert abs(val - round(val)) <= 1e-5
+    if r_cont["success"] and r_int["success"]:
+        assert r_cont["total_cost"] <= r_int["total_cost"] * (1.0 + 1e-3) + 1e-5
+
+
+@settings(max_examples=12, deadline=None)
+@given(
+    init_inv0=st.sampled_from([10.0, 40.0, 80.0]),
+    w_max=st.sampled_from([30.0, 60.0, 400.0]),
+    end_safety=st.booleans(),
+    peak_cap=st.booleans(),
+)
+def test_prop_warehouse_slack_validation_feasibility_and_cache_isolation(
+    init_inv0: float,
+    w_max: float,
+    end_safety: bool,
+    peak_cap: bool,
+) -> None:
+    data = _two_by_two_data(
+        horizon=4,
+        end_of_horizon_safety=end_safety,
+        enforce_peak_receipt_cap=peak_cap,
+        init_invs=(init_inv0, 5.0),
+        w_max=w_max,
+    )
+    init_vol = 1.0 * init_inv0 + 2.0 * 5.0
+    ok_strict, _ = validate_sc_data(data, allow_init_over_capacity=False)
+    ok_allow, _ = validate_sc_data(data, allow_init_over_capacity=True)
+    assert ok_allow is True
+    assert ok_strict is (init_vol <= w_max + 1e-6)
+    r_strict = solve_milp(data, mip_rel_gap=1e-4, use_cache=True, allow_warehouse_slack=False)
+    r_slack = solve_milp(data, mip_rel_gap=1e-4, use_cache=True, allow_warehouse_slack=True)
+    assert r_slack["success"] is True
+    assert r_slack["supplier_cap_ok"]
+    assert r_slack["moq_ok"]
+    assert r_slack["end_inv_ok"]
+    r_strict_2 = solve_milp(data, mip_rel_gap=1e-4, use_cache=True, allow_warehouse_slack=False)
+    assert r_strict_2["success"] == r_strict["success"]
+    if r_strict["success"]:
+        assert r_slack["warehouse_slack_used"] is False
+        assert r_slack["max_warehouse_slack"] <= 1e-5
+        assert r_slack["warehouse_ok"] is True
+        assert r_slack["total_cost"] <= r_strict["total_cost"] * (1.0 + 2e-3) + 1e-4
+    else:
+        assert r_slack["warehouse_slack_used"] is True or init_vol > w_max + 1e-6
+
+
+@settings(max_examples=25, deadline=None)
+@given(
+    p_low=st.sampled_from([2.0, 5.0, 10.0]),
+    p_high=st.sampled_from([50.0, 120.0, 200.0]),
+    ratio_mode=st.sampled_from(["healthy", "negative"]),
+    p_mult=st.sampled_from([1.0, 1.15]),
+    include_zero_price=st.booleans(),
+)
+def test_prop_disaggregate_cluster_cost_ratio_and_margin_warning_guard(
+    p_low: float,
+    p_high: float,
+    ratio_mode: str,
+    p_mult: float,
+    include_zero_price: bool,
+) -> None:
+    p1 = 0.0 if include_zero_price else p_low
+    c_price = (p1 * 10.0 + p_high * 10.0) / 20.0
+    ratio = 0.55 if ratio_mode == "healthy" else 1.25
+    base_cost_k1 = round(c_price * ratio, 4)
+    data = _two_by_two_data(horizon=1, p_mults=(p_mult, 1.2), base_costs=(base_cost_k1, 20.0))
+    rows_hist = []
+    for w in range(1, 5):
+        for kid, dem, price in [("A1", 10.0, p1), ("A2", 10.0, p_high), ("B1", 15.0, 30.0)]:
+            rows_hist.append({"week": w, "sku_id": kid, "category": "Cat", "demand": dem, "unit_price": price})
+    hist_df = pd.DataFrame(rows_hist)
+    seg = {
+        "sku_features_df": pd.DataFrame([
+            {"sku_id": "A1", "category": "Cat", "cluster_sku": "K1", "mean_demand": 10.0, "unit_price": p1},
+            {"sku_id": "A2", "category": "Cat", "cluster_sku": "K1", "mean_demand": 10.0, "unit_price": p_high},
+            {"sku_id": "B1", "category": "Cat", "cluster_sku": "K2", "mean_demand": 15.0, "unit_price": 30.0},
+        ]),
+        "cluster_scale_factors": {"K1": 1.0, "K2": 1.0},
+    }
+    q = np.zeros((2, 2, 1), dtype=float)
+    q[0, 0, 0] = 40.0
+    out = disaggregate_cluster_orders(q, data, hist_df, seg, train_weeks=4, scale_to_base=False)
+    assert not out.empty
+    assert int(out["Allocated Qty"].sum()) == 40
+    for _, row in out.iterrows():
+        assert row["Est Purchase Spend"] == pytest.approx(round(row["Allocated Qty"] * row["Est Unit Cost"], 2), abs=1e-6)
+        sku_p = p1 if row["SKU ID"] == "A1" else p_high
+        if sku_p > 1e-9:
+            assert row["Cost Basis"] == "Estimated (Cluster Cost-to-Price Ratio)"
+            expected_uc = round(sku_p * (base_cost_k1 / c_price) * p_mult, 2)
+            assert row["Est Unit Cost"] == pytest.approx(expected_uc, abs=1e-6)
+            if ratio_mode == "healthy":
+                assert not str(row["Margin Warning"]).startswith("Negative Margin")
+            else:
+                assert str(row["Margin Warning"]).startswith("Negative Margin")
+        else:
+            assert row["Cost Basis"] == "Cluster Standard Cost"
+            assert row["Margin Warning"] == "N/A (No CSV unit_cost)"
