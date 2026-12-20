@@ -498,3 +498,55 @@ def test_evaluate_plan_cumulative_vs_ontime_fill_rate() -> None:
     assert abs(ev["fill_rate"] - 0.7) <= 1e-9
     assert abs(ev["cumulative_fill_rate"] - 1.0) <= 1e-9
     assert 0.0 <= ev["fill_rate"] < ev["cumulative_fill_rate"] <= 1.0
+
+
+def test_economic_parameter_audit_and_min_fill_rate_protection() -> None:
+    from src.model import audit_economic_parameters
+
+    sc = _tiny_sc_data()
+    sc["horizon"] = 3
+    sc["suppliers"][0]["lead_time"] = 0
+    sc["suppliers"][0]["weekly_capacity"] = [200.0, 200.0, 200.0]
+    sc["skus"][0]["initial_inventory"] = 0.0
+    sc["skus"][0]["demand"] = [20.0, 20.0, 20.0]
+    sc["skus"][0]["base_unit_cost"] = 50.0
+    sc["skus"][0]["backorder_penalty"] = 10.0
+
+    warns = audit_economic_parameters(sc)
+    assert any("Economic parameter alert" in w for w in warns)
+
+    res_unprotected = solve_milp(sc, mip_rel_gap=1e-4, time_limit=10.0, use_cache=False)
+    assert res_unprotected["success"] is True
+    assert res_unprotected["fill_rate"] < 0.1
+
+    sc_guarded = copy.deepcopy(sc)
+    sc_guarded["min_fill_rate"] = 0.90
+    res_guarded = solve_milp(sc_guarded, mip_rel_gap=1e-4, time_limit=10.0, use_cache=False)
+    assert res_guarded["success"] is True
+    assert res_guarded["fill_rate_ok"] is True
+    assert res_guarded["fill_rate"] >= 0.90 - 1e-6
+
+
+def test_relative_order_eps_and_tight_big_m_invariants() -> None:
+    from src.model import _order_eps
+
+    q_huge = np.array([[[1e8, 1e-5]]])
+    eps_huge = _order_eps(q_huge, np.array([[50.0]]))
+    assert eps_huge > 1e-5
+    assert eps_huge <= 5.0
+
+    q_small = np.array([[[0.5, 0.0]]])
+    eps_small = _order_eps(q_small, np.array([[0.2]]))
+    assert eps_small < 0.2
+
+    sc = load_sc_data()
+    res = solve_milp(sc, mip_rel_gap=1e-4, time_limit=20.0, use_cache=False)
+    assert res["success"] is True
+    assert abs(res["total_cost"] - 96422.19) <= 1e-2
+
+    sc_prune = _tiny_sc_data()
+    sc_prune["suppliers"][0]["weekly_capacity"] = [5.0, 50.0, 50.0, 50.0]
+    sc_prune["skus"][0]["base_moq"] = 10.0
+    res_p = solve_milp(sc_prune, mip_rel_gap=1e-4, time_limit=10.0, use_cache=False)
+    assert res_p["success"] is True
+    assert float(res_p["q"][0, 0, 0]) == 0.0

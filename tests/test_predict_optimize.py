@@ -568,3 +568,129 @@ def test_infer_clean_train_weeks_supports_week_start_date_and_gaps() -> None:
         "unit_price": [10.0] * 4,
     })
     assert _infer_clean_train_weeks(df_gapped, horizon=8) == 12
+
+
+def test_disaggregate_scaled_demo_vs_production_po_mode() -> None:
+    from src.predict_optimize import disaggregate_cluster_orders
+
+    sc = load_sc_data()
+    hist = load_retail_history()
+    seg_scaled = segment_skus(hist, train_weeks=92, base_data=sc, scale_to_base=True)
+    q = np.zeros((len(sc["suppliers"]), len(sc["skus"]), int(sc["horizon"])), dtype=float)
+    q[0, 0, 0] = 100.0
+    df_scaled = disaggregate_cluster_orders(q, sc, hist, seg_scaled, train_weeks=92, start_week=93, scale_to_base=True)
+    assert not df_scaled.empty
+    assert set(df_scaled["Order Mode"]) == {"Scaled Demo"}
+    assert (df_scaled["Scale Factor"] != 1.0).all()
+    assert (df_scaled["Unscaled Est Qty"] > df_scaled["Allocated Qty"]).all()
+    assert (df_scaled["Margin Warning"] == "N/A (Scaled Demo Mode)").all()
+
+    seg_unscaled = segment_skus(hist, train_weeks=92, base_data=sc, scale_to_base=False)
+    df_prod = disaggregate_cluster_orders(q, sc, hist, seg_unscaled, train_weeks=92, start_week=93, scale_to_base=False)
+    assert not df_prod.empty
+    assert set(df_prod["Order Mode"]) == {"Production PO"}
+    assert (df_prod["Scale Factor"] == 1.0).all()
+    assert (df_prod["Unscaled Est Qty"] == df_prod["Allocated Qty"]).all()
+
+
+def test_rolling_horizon_baselines_and_cv_price_masking(pto_synthetic) -> None:
+    from src.predict_optimize import _fit_forecast_candidate
+
+    res = pto_synthetic
+    assert "rolling_baseline_on_actual" in res
+    assert "rolling_silver_meal_on_actual" in res
+    assert isinstance(res["rolling_baseline_feasible"], bool)
+    assert isinstance(res["rolling_silver_meal_feasible"], bool)
+    assert "rh_fallback_weeks" in res
+    assert res["rolling_pto_on_actual"]["total_cost"] <= res["rolling_baseline_on_actual"]["total_cost"] + 1e-6
+
+    s = np.linspace(10.0, 20.0, 60)
+    exog = np.zeros((60, 2), dtype=float)
+    exog[:, 0] = np.sin(np.arange(60) * 0.2)
+    exog[:40, 1] = np.linspace(-0.2, 0.2, 40)
+    exog_mut = exog.copy()
+    exog_mut[40:48, 1] = 1.9
+    spec = {"kind": "trend_fourier", "alpha": 1.0, "decay": 1.0, "use_exog": True, "huber": True, "winz": False, "downweight_zero": False}
+    p_masked_1 = _fit_forecast_candidate(s, 40, 8, spec, exog=exog, mask_future_exog_cols=(1,))
+    p_masked_2 = _fit_forecast_candidate(s, 40, 8, spec, exog=exog_mut, mask_future_exog_cols=(1,))
+    p_unmasked_1 = _fit_forecast_candidate(s, 40, 8, spec, exog=exog)
+    p_unmasked_2 = _fit_forecast_candidate(s, 40, 8, spec, exog=exog_mut)
+    assert np.allclose(p_masked_1, p_masked_2)
+    assert not np.allclose(p_unmasked_1, p_unmasked_2)
+
+
+def test_rolling_horizon_fallback_on_milp_failure(monkeypatch) -> None:
+    import src.predict_optimize as po
+
+    sc = load_sc_data()
+    hist = load_retail_history(SYNTHETIC_HISTORY_PATH)
+    seg = segment_skus(hist, train_weeks=92, base_data=sc, scale_to_base=True)
+    fc = forecast_cluster_demands(seg["cluster_series"], train_weeks=92, horizon=12, strict_future_exog=True, price_col_idx=seg.get("exog_price_col_idx"))
+    act_data = copy.deepcopy(sc)
+    for sku in act_data["skus"]:
+        cid = sku["id"]
+        sku["demand"] = fc["actuals"][cid].tolist()
+        sku["safety_stock"] = float(fc["safety_stocks"][cid])
+
+    orig_solve = po.solve_milp
+    call_count = {"n": 0}
+
+    def flaky_solve(data, *args, **kwargs):
+        call_count["n"] += 1
+        if int(data["horizon"]) == 12:
+            return {"success": False, "message": "Simulated solver failure"}
+        return orig_solve(data, *args, **kwargs)
+
+    monkeypatch.setattr(po, "solve_milp", flaky_solve)
+    rh = po.solve_rolling_horizon_pto(act_data, seg["cluster_series"], seg.get("cluster_exog", {}), fc, train_weeks=92, strict_future_exog=True, price_col_idx=seg.get("exog_price_col_idx"))
+    assert 1 in rh["failed_weeks"]
+    assert 1 in rh["fallback_weeks"]
+    assert float(np.sum(rh["q"][:, :, 0])) > 0.0
+    assert len(rh["weekly_solve_times"]) == 12
+    assert len(rh["weekly_achieved_gaps"]) == 12
+    assert all(float(t) >= 0.0 for t in rh["weekly_solve_times"])
+
+
+def test_scale_mismatch_blocks_unscaled_production_po_by_default() -> None:
+    from src.predict_optimize import run_live_plan
+
+    sc = load_sc_data()
+    uci_df = load_retail_history()
+    pto_blocked = run_predict_then_optimize(service_level=0.95, mip_rel_gap=5e-3, history_df=uci_df, base_data=sc, scale_to_base=False)
+    live_blocked = run_live_plan(service_level=0.95, mip_rel_gap=5e-3, history_df=uci_df, base_data=sc, scale_to_base=False)
+    assert pto_blocked["success"] is False and pto_blocked.get("blocked_reason") == "scale_mismatch"
+    assert live_blocked["success"] is False and live_blocked.get("blocked_reason") == "scale_mismatch"
+    assert pto_blocked["scale_warnings"] and live_blocked["scale_warnings"]
+    live_override = run_live_plan(service_level=0.95, mip_rel_gap=5e-3, history_df=uci_df, base_data=sc, scale_to_base=False, block_on_scale_mismatch=False)
+    assert live_override["success"] is True
+
+
+def test_disaggregate_enforce_sku_lot_rules_consolidates_moq_and_pack() -> None:
+    from src.predict_optimize import disaggregate_cluster_orders
+
+    sc = load_sc_data()
+    sc["horizon"] = 2
+    sc["suppliers"] = [sc["suppliers"][2]]
+    sc["skus"] = [sc["skus"][0]]
+    sc["skus"][0]["base_moq"] = 20.0
+    rows = []
+    for w in range(1, 5):
+        rows.append({"week": w, "sku_id": "S-BIG", "category": "Cat", "demand": 90.0, "unit_price": 80.0, "moq": 20.0, "pack_size": 10.0})
+        rows.append({"week": w, "sku_id": "S-SMALL", "category": "Cat", "demand": 10.0, "unit_price": 80.0, "moq": 20.0, "pack_size": 10.0})
+    hist_df = pd.DataFrame(rows)
+    seg = {
+        "sku_features_df": pd.DataFrame([
+            {"sku_id": "S-BIG", "category": "Cat", "cluster_sku": "SKU-01", "mean_demand": 90.0, "unit_price": 80.0},
+            {"sku_id": "S-SMALL", "category": "Cat", "cluster_sku": "SKU-01", "mean_demand": 10.0, "unit_price": 80.0},
+        ]),
+        "cluster_scale_factors": {"SKU-01": 1.0},
+    }
+    q = np.zeros((1, 1, 2), dtype=float)
+    q[0, 0, 0] = 50.0
+    unconstrained = disaggregate_cluster_orders(q, sc, hist_df, seg, train_weeks=4, scale_to_base=False, enforce_sku_lot_rules=False)
+    assert (unconstrained["MOQ / Pack Advisory"] != "OK").any()
+    constrained = disaggregate_cluster_orders(q, sc, hist_df, seg, train_weeks=4, scale_to_base=False, enforce_sku_lot_rules=True)
+    assert (constrained["MOQ / Pack Advisory"] == "OK").all()
+    assert int(constrained["Allocated Qty"].sum()) <= 50
+    assert (constrained["Allocated Qty"] >= 20).all()
+    assert (constrained["Allocated Qty"] % 10 == 0).all()

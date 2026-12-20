@@ -477,6 +477,38 @@ def test_prop_disaggregate_cluster_orders_conservation(q_vals, zero_dem, has_uni
 
 @settings(max_examples=25, deadline=None)
 @given(
+    target_qty=st.integers(min_value=24, max_value=200),
+    sku_moq=st.sampled_from([10.0, 20.0, 30.0]),
+    sku_pack=st.sampled_from([4.0, 5.0, 10.0]),
+)
+def test_prop_disaggregate_enforce_sku_lot_rules_invariants(target_qty, sku_moq, sku_pack):
+    data = _two_by_two_data(horizon=1)
+    rows_hist = []
+    for w in range(1, 5):
+        for kid, dem in [("A1", 85.0), ("A2", 15.0), ("B1", 50.0)]:
+            rows_hist.append({"week": w, "sku_id": kid, "category": "Cat", "demand": dem, "unit_price": 40.0, "moq": sku_moq, "pack_size": sku_pack})
+    hist_df = pd.DataFrame(rows_hist)
+    seg = {
+        "sku_features_df": pd.DataFrame([
+            {"sku_id": "A1", "category": "Cat", "cluster_sku": "K1", "mean_demand": 85.0, "unit_price": 40.0},
+            {"sku_id": "A2", "category": "Cat", "cluster_sku": "K1", "mean_demand": 15.0, "unit_price": 40.0},
+            {"sku_id": "B1", "category": "Cat", "cluster_sku": "K2", "mean_demand": 50.0, "unit_price": 40.0},
+        ]),
+        "cluster_scale_factors": {"K1": 1.0, "K2": 1.0},
+    }
+    q = np.zeros((2, 2, 1), dtype=float)
+    q[0, 0, 0] = float(target_qty)
+    out = disaggregate_cluster_orders(q, data, hist_df, seg, train_weeks=4, scale_to_base=False, enforce_sku_lot_rules=True)
+    if out.empty:
+        return
+    assert int(out["Allocated Qty"].sum()) <= target_qty
+    assert (out["Allocated Qty"] >= sku_moq - 1e-6).all()
+    assert (out["Allocated Qty"] % int(round(sku_pack)) == 0).all()
+    assert (out["MOQ / Pack Advisory"] == "OK").all()
+
+
+@settings(max_examples=25, deadline=None)
+@given(
     rows_n=st.integers(min_value=2, max_value=3),
     cols_n=st.integers(min_value=2, max_value=3),
     arr_flat=st.lists(st.floats(min_value=-100.0, max_value=100.0, allow_nan=False, allow_infinity=False), min_size=9, max_size=9),

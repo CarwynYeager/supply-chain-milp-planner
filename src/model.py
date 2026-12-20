@@ -50,6 +50,8 @@ def validate_sc_data(data: dict, min_horizon: int = 2) -> tuple[bool, str]:
     for opt_pos in ("weekly_budget", "total_budget"):
         if opt_pos in data and data[opt_pos] is not None and (not _is_num(data[opt_pos]) or float(data[opt_pos]) <= 0):
             return False, f"'{opt_pos}' must be a positive number."
+    if "min_fill_rate" in data and data["min_fill_rate"] is not None and (not _is_num(data["min_fill_rate"]) or not (0.0 <= float(data["min_fill_rate"]) <= 1.0)):
+        return False, "'min_fill_rate' must be between 0.0 and 1.0."
     horizon, w_cap, suppliers, skus = int(data["horizon"]), float(data["warehouse_capacity"]), data["suppliers"], data["skus"]
     if not isinstance(suppliers, list) or not suppliers or not isinstance(skus, list) or not skus:
         return False, "'suppliers' and 'skus' must be non-empty lists."
@@ -109,6 +111,7 @@ def extract_arrays(data: dict) -> dict:
         "integer_orders": bool(data.get("integer_orders", False)),
         "weekly_budget": None if data.get("weekly_budget") is None else float(data["weekly_budget"]),
         "total_budget": None if data.get("total_budget") is None else float(data["total_budget"]),
+        "min_fill_rate": None if data.get("min_fill_rate") is None else float(data["min_fill_rate"]),
         "leads": [int(s["lead_time"]) for s in suppliers],
         "p_mults": np.array([float(s["price_multiplier"]) for s in suppliers]),
         "k_costs": np.array([float(s["fixed_order_cost"]) for s in suppliers]),
@@ -123,6 +126,19 @@ def extract_arrays(data: dict) -> dict:
     }
 
 
+def _order_eps(q: np.ndarray, moq: np.ndarray | float = 0.0) -> float:
+    q_arr = np.asarray(q, dtype=float)
+    q_max = float(np.max(np.abs(q_arr))) if q_arr.size else 0.0
+    moq_arr = np.asarray(moq, dtype=float)
+    pos_moq = moq_arr[moq_arr > 0.0]
+    min_pos_moq = float(np.min(pos_moq)) if pos_moq.size else 0.0
+    if q_max > 0.0:
+        rel_eps = 1e-9 * q_max
+        base_eps = max(1e-6, rel_eps)
+        return float(min(base_eps, 0.1 * min_pos_moq)) if min_pos_moq > 0.0 else float(base_eps)
+    return 1e-6
+
+
 def is_plan_feasible(plan: dict) -> bool:
     return bool(
         plan.get("warehouse_ok", False)
@@ -132,6 +148,7 @@ def is_plan_feasible(plan: dict) -> bool:
         and plan.get("end_inv_ok", False)
         and plan.get("budget_ok", False)
         and plan.get("pack_ok", False)
+        and plan.get("fill_rate_ok", True)
     )
 
 
@@ -145,7 +162,9 @@ def evaluate_plan(data: dict, q: np.ndarray, arrays: dict | None = None) -> dict
             valid[s_idx, :, : T - lead] = True
             arrivals[:, lead:] += q_arr[s_idx, :, : T - lead]
     q_eff = np.where(valid, q_arr, 0.0)
-    delta = (q_eff > 1e-6).astype(int)
+    moq_mat = a["moq_mults"][:, None] * a["base_moqs"][None, :]
+    order_eps = _order_eps(q_eff, moq_mat)
+    delta = (q_eff > order_eps).astype(int)
     net_inv = (a["inits"] - a["init_bo"])[:, None] + np.cumsum(arrivals - a["demands"], axis=1)
     inv, bo = np.maximum(0.0, net_inv), np.maximum(0.0, -net_inv)
     ss_short = np.maximum(0.0, a["safeties"][:, None] - inv)
@@ -182,7 +201,7 @@ def evaluate_plan(data: dict, q: np.ndarray, arrays: dict | None = None) -> dict
     avg_working_capital = float(np.mean(weekly_inv_val)) if T > 0 else 0.0
     tot_q_sku = np.sum(q_eff, axis=(0, 2))
     tot_spend_sku = np.sum(q_cost, axis=(0, 2))
-    actual_unit_costs = np.where(tot_q_sku > 1e-6, tot_spend_sku / np.maximum(tot_q_sku, 1e-12), a["base_costs"])
+    actual_unit_costs = np.where(tot_q_sku > order_eps, tot_spend_sku / np.maximum(tot_q_sku, 1e-12), a["base_costs"])
     actual_spend_avg_working_capital = float(np.mean(actual_unit_costs @ inv)) if T > 0 else 0.0
     valuation_gap_pct = float((actual_spend_avg_working_capital - avg_working_capital) / avg_working_capital * 100.0) if avg_working_capital > 1e-12 else 0.0
     unmet = np.minimum(a["demands"], bo)
@@ -229,13 +248,13 @@ def evaluate_plan(data: dict, q: np.ndarray, arrays: dict | None = None) -> dict
     tot_d_val = float(np.sum(a["base_costs"][:, None] * a["demands"]))
     unmet_val = float(np.sum(a["base_costs"][:, None] * unmet))
     value_fill_rate = max(0.0, min(1.0, 1.0 - unmet_val / tot_d_val)) if tot_d_val > 0 else 1.0
-    moq_mat = a["moq_mults"][:, None] * a["base_moqs"][None, :]
     end_inv_ok = bool((not a["end_of_horizon_safety"]) or np.all(inv[:, -1] >= a["safeties"] - 1e-6))
     peak_receipt_ok = bool((not a["enforce_peak_receipt_cap"]) or all(u <= w_max + 1e-6 for u in midweek_receipt_vol))
     budget_ok = bool((a["weekly_budget"] is None or all(sp <= a["weekly_budget"] + 1e-4 for sp in weekly_spend)) and (a["total_budget"] is None or (pc + fc) <= a["total_budget"] + 1e-4))
-    pack_ok = bool(all(np.all((q_eff[:, i, :] <= 1e-6) | (np.abs(q_eff[:, i, :] / ps - np.round(q_eff[:, i, :] / ps)) <= 1e-4)) for i, ps in enumerate(a["pack_sizes"]) if ps > 0.0))
+    fill_rate_ok = bool(a["min_fill_rate"] is None or fill >= a["min_fill_rate"] - 1e-6)
+    pack_ok = bool(all(np.all((q_eff[:, i, :] <= order_eps) | (np.abs(q_eff[:, i, :] / ps - np.round(q_eff[:, i, :] / ps)) <= 1e-4)) for i, ps in enumerate(a["pack_sizes"]) if ps > 0.0))
     if a["integer_orders"]:
-        pack_ok = pack_ok and bool(np.all((q_eff <= 1e-6) | (np.abs(q_eff - np.round(q_eff)) <= 1e-4)))
+        pack_ok = pack_ok and bool(np.all((q_eff <= order_eps) | (np.abs(q_eff - np.round(q_eff)) <= 1e-4)))
     return {
         "q": q_eff, "delta": delta, "inventory": inv, "backorder": bo, "safety_shortfall": ss_short,
         "warehouse_usage": wh_u, "midweek_receipt_volume": midweek_receipt_vol, "peak_midweek_receipt": peak_midweek_receipt,
@@ -254,8 +273,8 @@ def evaluate_plan(data: dict, q: np.ndarray, arrays: dict | None = None) -> dict
         "peak_warehouse": float(max(wh_u)) if wh_u else 0.0,
         "warehouse_ok": all(u <= w_max + 1e-6 for u in wh_u), "peak_receipt_ok": peak_receipt_ok,
         "supplier_cap_ok": bool(np.all(sup_u <= a["caps"] + 1e-6)),
-        "moq_ok": bool(np.all((q_eff <= 1e-6) | (q_eff >= moq_mat[:, :, None] - 1e-6))),
-        "end_inv_ok": end_inv_ok, "budget_ok": budget_ok, "pack_ok": pack_ok,
+        "moq_ok": bool(np.all((q_eff <= order_eps) | (q_eff >= moq_mat[:, :, None] - 1e-6))),
+        "end_inv_ok": end_inv_ok, "budget_ok": budget_ok, "pack_ok": pack_ok, "fill_rate_ok": fill_rate_ok,
     }
 
 
@@ -325,7 +344,6 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
                         ub[ip] = 0.0
                 else:
                     cap_t = a["caps"][s, t]
-                    ub[iq], ub[id_] = cap_t, 1.0
                     net_req = max(0.0, float(np.max(cum_deficit[arr:])))
                     raw_m = max(net_req, float(np.sum(a["demands"][i, arr:]) + a["safeties"][i] + a["init_bo"][i]), moq)
                     if ps > 0.0:
@@ -334,13 +352,24 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
                         big_m = min(max_cap, raw_m)
                     else:
                         big_m = min(cap_t, raw_m)
-                    add([id_, iq], [moq, -1.0], -np.inf, 0.0)
-                    add([iq, id_], [1.0, -big_m], -np.inf, 0.0)
-                    if joint_rep:
-                        add([id_, off_z + s * T + t], [1.0, -1.0], -np.inf, 0.0)
-                    if ip >= 0:
-                        ub[ip] = float(np.floor(cap_t / ps + 1e-9))
-                        add([iq, ip], [1.0, -ps], 0.0, 0.0)
+                    if a["enforce_peak_receipt_cap"] and a["vols"][i] > 1e-12:
+                        wh_cap = w_max / float(a["vols"][i])
+                        if ps > 0.0:
+                            wh_cap = float(np.floor(wh_cap / ps + 1e-9) * ps)
+                        big_m = min(big_m, wh_cap)
+                    if big_m < moq - 1e-9 or cap_t < moq - 1e-9:
+                        ub[iq] = ub[id_] = 0.0
+                        if ip >= 0:
+                            ub[ip] = 0.0
+                    else:
+                        ub[iq], ub[id_] = big_m, 1.0
+                        add([id_, iq], [moq, -1.0], -np.inf, 0.0)
+                        add([iq, id_], [1.0, -big_m], -np.inf, 0.0)
+                        if joint_rep:
+                            add([id_, off_z + s * T + t], [1.0, -1.0], -np.inf, 0.0)
+                        if ip >= 0:
+                            ub[ip] = float(np.floor(big_m / ps + 1e-9))
+                            add([iq, ip], [1.0, -ps], 0.0, 0.0)
 
     for i in range(N):
         for t in range(T):
@@ -408,13 +437,19 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
         if a["total_budget"] is not None:
             add(all_cols, all_vals, -np.inf, float(a["total_budget"]))
 
+    if a["min_fill_rate"] is not None:
+        tot_dem = float(np.sum(a["demands"]))
+        if tot_dem > 1e-9:
+            add([off_bo + i * T + t for i in range(N) for t in range(T)], [1.0] * n_inv, -np.inf, (1.0 - a["min_fill_rate"]) * tot_dem)
+
     res = milp(c=c, integrality=integrality, bounds=Bounds(lb, ub), constraints=LinearConstraint(csc_matrix((vals, (rows, cols)), shape=(rid, n_vars)), np.array(lb_c), np.array(ub_c)), options={"mip_rel_gap": mip_rel_gap, "time_limit": time_limit})
     dt = time.perf_counter() - t0
     if res.x is None:
         return _fail(int(res.status), str(res.message), dt)
     q_raw = res.x[:n_q].reshape((S, N, T))
     d_raw = res.x[off_d : off_d + n_q].reshape((S, N, T))
-    m = evaluate_plan(data, np.where((d_raw > 0.5) & (q_raw > 1e-6), q_raw, 0.0), arrays=a)
+    order_eps = _order_eps(q_raw, a["moq_mults"][:, None] * a["base_moqs"][None, :])
+    m = evaluate_plan(data, np.where((d_raw > 0.5) & (q_raw > order_eps), q_raw, 0.0), arrays=a)
     if not is_plan_feasible(m):
         return _fail(int(res.status), f"Solution violated operational constraints: {res.message}", dt)
     dual_bound = getattr(res, "mip_dual_bound", None)
@@ -503,3 +538,23 @@ def diagnose_infeasibility(data: dict, mip_rel_gap: float = 1e-2, time_limit: fl
     if not bottlenecks:
         bottlenecks.append("Multiple constraints jointly make the problem infeasible (e.g., lead time + initial inventory + capacity + end-of-horizon safety).")
     return bottlenecks
+
+
+def audit_economic_parameters(data: dict) -> list[str]:
+    warnings: list[str] = []
+    suppliers = data.get("suppliers") or []
+    min_p_mult = min(float(s["price_multiplier"]) for s in suppliers) if suppliers else 1.0
+    for sku in data.get("skus", []):
+        min_unit_cost = float(sku["base_unit_cost"]) * min_p_mult
+        b_pen = float(sku["backorder_penalty"])
+        if b_pen + 1e-9 < min_unit_cost:
+            warnings.append(
+                f"Economic parameter alert for {sku['id']}: backorder_penalty ({b_pen:,.2f}) < min unit purchase cost ({min_unit_cost:,.2f}). "
+                "MILP may rationally skip replenishment (fill_rate -> 0%) unless min_fill_rate or end_of_horizon_safety is enforced."
+            )
+    if not data.get("end_of_horizon_safety", False) and data.get("min_fill_rate") is None:
+        warnings.append(
+            "Ending inventory is unprotected at horizon end (end_of_horizon_safety=False and min_fill_rate=None); "
+            "MILP may draw ending inventory down to 0."
+        )
+    return warnings

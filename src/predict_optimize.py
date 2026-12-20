@@ -5,8 +5,8 @@ from statistics import NormalDist
 import numpy as np
 import pandas as pd
 
-from src.baseline import solve_heuristic_baseline
-from src.model import SAFETY_PENALTY_MULT, evaluate_plan, extract_arrays, is_plan_feasible, load_sc_data, solve_milp
+from src.baseline import solve_heuristic_baseline, solve_silver_meal_baseline
+from src.model import SAFETY_PENALTY_MULT, _order_eps, evaluate_plan, extract_arrays, is_plan_feasible, load_sc_data, solve_milp
 
 HISTORY_PATH = Path(__file__).resolve().parent.parent / "data" / "online_retail_II_sku_weekly_train92.csv"
 SYNTHETIC_HISTORY_PATH = Path(__file__).resolve().parent.parent / "data" / "retail_sku_history.csv"
@@ -227,6 +227,9 @@ def clean_retail_history_df(df: pd.DataFrame, train_weeks: int | None = None) ->
                 agg_spec[col] = "max"
         if "unit_cost" in out.columns:
             agg_spec["unit_cost"] = "median"
+        for opt_col in ("moq", "pack_size"):
+            if opt_col in out.columns:
+                agg_spec[opt_col] = "median"
         out = out.groupby(["sku_id", "week"], as_index=False).agg(agg_spec)
     dedup_merged_rows = pre_dedup - len(out)
     neg_mask = out["demand"] < 0.0
@@ -269,6 +272,11 @@ def validate_retail_history(df: pd.DataFrame, min_skus: int = 6, min_weeks: int 
         cst_num = pd.to_numeric(df["unit_cost"], errors="coerce")
         if cst_num.isna().any() or not np.isfinite(cst_num.to_numpy(dtype=float)).all() or (cst_num <= 0).any():
             return False, "CSV optional column 'unit_cost' must contain finite positive numbers."
+    for opt_col in ("moq", "pack_size"):
+        if opt_col in df.columns:
+            opt_num = pd.to_numeric(df[opt_col], errors="coerce")
+            if opt_num.isna().any() or not np.isfinite(opt_num.to_numpy(dtype=float)).all() or (opt_num <= 0).any():
+                return False, f"CSV optional column '{opt_col}' must contain finite positive numbers."
     if df.assign(_wk=wk_num.astype(int), _sku=sku_norm).duplicated(subset=["_sku", "_wk"]).any():
         return False, "CSV contains duplicate (sku_id, week) rows."
     present_exog = [c for c in EXOG_COLS if c in df.columns]
@@ -342,7 +350,7 @@ def segment_skus(history_df: pd.DataFrame, train_weeks: int = 92, base_data: dic
     exog_cols = [c for c in EXOG_COLS if c in history_df.columns]
     exog_frames = {col: merged_hist.groupby(["cluster_sku", "week"])[col].mean().unstack(fill_value=0.0) for col in exog_cols}
     wp = merged_hist.groupby(["cluster_sku", "week"])["unit_price"].median().unstack()
-    c_series, cluster_exog, rows, scale_factors = {}, {}, [], {}
+    c_series, cluster_exog, rows, scale_factors, exog_price_col_idx = {}, {}, [], {}, {}
     for c_id in sku_ids:
         raw_s = wc.loc[c_id].reindex(all_weeks, fill_value=0.0).to_numpy(dtype=float)
         sf = (base_means[c_id] / max(float(np.mean(raw_s[:train_weeks])), 1e-6)) if scale_to_base else 1.0
@@ -362,10 +370,13 @@ def segment_skus(history_df: pd.DataFrame, train_weeks: int = 92, base_data: dic
             lp[train_weeks:] = 0.0
         if float(np.std(lp[:train_weeks])) > 1e-4:
             ex_arr = np.column_stack([ex_arr, lp]) if ex_arr.shape[1] > 0 else lp[:, None]
+            exog_price_col_idx[c_id] = ex_arr.shape[1] - 1
+        else:
+            exog_price_col_idx[c_id] = None
         cluster_exog[c_id] = ex_arr
         sub = feat[feat["cluster_sku"] == c_id]
         rows.append({"Cluster Group": c_id, "SKU Count": int(len(sub)), "Dominant ABC-XYZ": str(sub["abc_xyz"].mode().iloc[0]), f"Mean Revenue ({curr})": round(float(sub["total_revenue"].mean()), 2), "Mean CV": round(float(sub["cv"].mean()), 3), "Mean Order Freq": round(float(sub["order_frequency"].mean()), 3)})
-    return {"sku_features_df": feat, "cluster_summary_df": pd.DataFrame(rows), "pca_explained_variance": pca_var, "cluster_series": c_series, "cluster_exog": cluster_exog, "cluster_scale_factors": scale_factors}
+    return {"sku_features_df": feat, "cluster_summary_df": pd.DataFrame(rows), "pca_explained_variance": pca_var, "cluster_series": c_series, "cluster_exog": cluster_exog, "cluster_scale_factors": scale_factors, "exog_price_col_idx": exog_price_col_idx}
 
 
 def detect_scale_mismatch(cluster_series: dict, base_data: dict, train_weeks: int, scale_to_base: bool) -> list[str]:
@@ -430,7 +441,7 @@ def _build_robust_candidates() -> list[dict]:
     return cands
 
 
-def _fit_forecast_candidate(s: np.ndarray, train_end: int, step_h: int, spec: dict, exog: np.ndarray | None = None) -> np.ndarray:
+def _fit_forecast_candidate(s: np.ndarray, train_end: int, step_h: int, spec: dict, exog: np.ndarray | None = None, mask_future_exog_cols: tuple[int, ...] = ()) -> np.ndarray:
     kind = str(spec["kind"])
     alpha = float(spec["alpha"])
     decay = float(spec["decay"])
@@ -438,7 +449,16 @@ def _fit_forecast_candidate(s: np.ndarray, train_end: int, step_h: int, spec: di
     huber = bool(spec["huber"])
     winz = bool(spec["winz"])
     dw_zero = bool(spec["downweight_zero"])
-    ex = exog if use_exog else None
+    if use_exog and exog is not None:
+        if mask_future_exog_cols:
+            ex = exog.copy()
+            for col_idx in mask_future_exog_cols:
+                if 0 <= col_idx < ex.shape[1]:
+                    ex[train_end : train_end + step_h, col_idx] = 0.0
+        else:
+            ex = exog
+    else:
+        ex = None
     y_raw = s[:train_end].copy()
     y_fit = _winsorize_train(y_raw) if winz else y_raw
     if kind in ("trend_fourier", "log_trend_fourier"):
@@ -469,7 +489,7 @@ def _fit_forecast_candidate(s: np.ndarray, train_end: int, step_h: int, spec: di
     return buf[train_end:]
 
 
-def forecast_cluster_demands(cluster_series: dict, train_weeks: int = 92, horizon: int = 12, service_level: float = 0.95, lead_times: dict[str, float] | None = None, cluster_exog: dict[str, np.ndarray] | None = None, cost_ratios: dict[str, float] | None = None, live_mode: bool = False) -> dict:
+def forecast_cluster_demands(cluster_series: dict, train_weeks: int = 92, horizon: int = 12, service_level: float = 0.95, lead_times: dict[str, float] | None = None, cluster_exog: dict[str, np.ndarray] | None = None, cost_ratios: dict[str, float] | None = None, live_mode: bool = False, strict_future_exog: bool = True, price_col_idx: dict[str, int | None] | None = None) -> dict:
     forecasts, actuals, lower_bounds, upper_bounds, safety_stocks, selected_models, rows = {}, {}, {}, {}, {}, {}, []
     model_specs, cost_aware_shifts, cost_aware_forecasts = {}, {}, {}
     if not (0.0 < float(service_level) < 1.0):
@@ -486,10 +506,12 @@ def forecast_cluster_demands(cluster_series: dict, train_weeks: int = 92, horizo
     for c_id in sorted(cluster_series):
         s = np.asarray(cluster_series[c_id], dtype=float)
         exog = np.asarray(cluster_exog[c_id], dtype=float) if cluster_exog and c_id in cluster_exog else None
+        p_idx = price_col_idx.get(c_id) if price_col_idx else None
+        mask_cols = (int(p_idx),) if (strict_future_exog and p_idx is not None) else ()
         oof_t = np.concatenate([s[orig : orig + val_h] for orig in origins])
         best_mae, best_spec, best_oof_p = np.inf, candidates[0], oof_t
         for spec in candidates:
-            oof_p = np.concatenate([_fit_forecast_candidate(s, orig, val_h, spec, exog=exog) for orig in origins])
+            oof_p = np.concatenate([_fit_forecast_candidate(s, orig, val_h, spec, exog=exog, mask_future_exog_cols=mask_cols) for orig in origins])
             mae = float(np.mean(np.abs(oof_t - oof_p)))
             if mae < best_mae:
                 best_mae, best_spec, best_oof_p = mae, spec, oof_p
@@ -498,7 +520,7 @@ def forecast_cluster_demands(cluster_series: dict, train_weeks: int = 92, horizo
         sigma_hat = max(raw_std if np.isfinite(raw_std) else 0.0, 1e-3)
         mad_r = float(np.median(np.abs(res - np.median(res))))
         sigma_rob = max(min(sigma_hat, 1.4826 * mad_r) if mad_r > 1e-9 else sigma_hat, 1e-3)
-        fc_arr = np.round(_fit_forecast_candidate(s, train_weeks, horizon, best_spec, exog=exog), 2)
+        fc_arr = np.round(_fit_forecast_candidate(s, train_weeks, horizon, best_spec, exog=exog, mask_future_exog_cols=mask_cols), 2)
         act_h = None if live_mode else np.round(s[train_weeks : train_weeks + horizon], 2)
         q_emp = max(0.0, float(np.quantile(res, service_level)))
         q_norm = z_val * sigma_rob
@@ -531,7 +553,7 @@ def forecast_cluster_demands(cluster_series: dict, train_weeks: int = 92, horizo
     return {"forecasts": forecasts, "actuals": actuals, "lower_bounds": lower_bounds, "upper_bounds": upper_bounds, "safety_stocks": safety_stocks, "selected_models": selected_models, "model_specs": model_specs, "cost_aware_shifts": cost_aware_shifts, "cost_aware_forecasts": cost_aware_forecasts, "metrics_df": pd.DataFrame(rows)}
 
 
-def solve_rolling_horizon_pto(act_data: dict, cluster_series: dict, cluster_exog: dict, fc: dict, train_weeks: int, mip_rel_gap: float = 0.015, time_limit: float = 4.0) -> dict:
+def solve_rolling_horizon_pto(act_data: dict, cluster_series: dict, cluster_exog: dict, fc: dict, train_weeks: int, mip_rel_gap: float = 0.015, time_limit: float = 4.0, strict_future_exog: bool = True, price_col_idx: dict[str, int | None] | None = None, warehouse_buffer_pct: float = 0.05) -> dict:
     a_act = extract_arrays(act_data)
     S, N, T = a_act["S"], a_act["N"], a_act["T"]
     min_lead = min(a_act["leads"])
@@ -539,15 +561,118 @@ def solve_rolling_horizon_pto(act_data: dict, cluster_series: dict, cluster_exog
     net_inv = a_act["inits"] - a_act["init_bo"]
     arrivals_sched = a_act["in_transit"].copy()
     failed_weeks: list[int] = []
+    fallback_weeks: list[int] = []
+    weekly_solve_times: list[float] = []
+    weekly_achieved_gaps: list[float | None] = []
     cum_spend = 0.0
     tot_budget = act_data.get("total_budget")
     joint_rep = a_act["joint_replenishment"]
+    moq_mat = a_act["moq_mults"][:, None] * a_act["base_moqs"][None, :]
     for t in range(T):
         if t + min_lead < T:
             rem_budget = None if tot_budget is None else float(tot_budget) - cum_spend
+            sub = None
+            wk_solve_time = 0.0
+            wk_gap: float | None = None
             if rem_budget is not None and rem_budget <= 1e-6:
                 sub_res = {"success": False}
             else:
+                rem = T - t
+                sub = copy.deepcopy(act_data)
+                sub["horizon"] = rem
+                if rem_budget is not None:
+                    sub["total_budget"] = rem_budget
+                for sup in sub["suppliers"]:
+                    sup["weekly_capacity"] = sup["weekly_capacity"][t:T]
+                raw_preds: list[list[float]] = []
+                for i, sku in enumerate(sub["skus"]):
+                    cid = sku["id"]
+                    spec = fc["model_specs"][cid]
+                    exog = np.asarray(cluster_exog[cid], dtype=float) if cluster_exog and cid in cluster_exog else None
+                    p_idx = price_col_idx.get(cid) if price_col_idx else None
+                    mask_cols = (int(p_idx),) if (strict_future_exog and p_idx is not None) else ()
+                    pred_rem = _fit_forecast_candidate(np.asarray(cluster_series[cid], dtype=float), train_weeks + t, rem, spec, exog=exog, mask_future_exog_cols=mask_cols)
+                    raw_preds.append(np.round(pred_rem, 2).tolist())
+                    sku["demand"] = np.round(pred_rem + float(fc["cost_aware_shifts"].get(cid, 0.0)), 2).tolist()
+                    sku["initial_inventory"] = max(0.0, float(net_inv[i]))
+                    sku["initial_backorder"] = max(0.0, float(-net_inv[i]))
+                    sku["in_transit"] = arrivals_sched[i, t:T].tolist()
+                w_nom = float(act_data["warehouse_capacity"])
+                init_vol_t = float(np.dot(a_act["vols"], np.maximum(0.0, net_inv)))
+                buf = min(max(float(warehouse_buffer_pct), 0.0), 0.50)
+                if buf > 0.0 and init_vol_t <= w_nom + 1e-6:
+                    target_wh = w_nom * (1.0 - buf)
+                    sub["warehouse_capacity"] = max(target_wh, min(w_nom, init_vol_t + 1e-3))
+                sub_res = solve_milp(sub, max(mip_rel_gap, 0.015), min(time_limit, 4.0), use_cache=False)
+                wk_solve_time += float(sub_res.get("solve_time_sec") or 0.0)
+                if not sub_res.get("success") and float(sub["warehouse_capacity"]) < w_nom - 1e-6:
+                    sub["warehouse_capacity"] = w_nom
+                    sub_res = solve_milp(sub, max(mip_rel_gap, 0.015), min(time_limit, 4.0), use_cache=False)
+                    wk_solve_time += float(sub_res.get("solve_time_sec") or 0.0)
+                if sub_res.get("achieved_gap") is not None:
+                    wk_gap = float(sub_res["achieved_gap"])
+            weekly_solve_times.append(round(wk_solve_time, 6))
+            weekly_achieved_gaps.append(wk_gap)
+            q_t = None
+            if sub_res.get("success"):
+                q_t = sub_res["q"][:, :, 0]
+            else:
+                failed_weeks.append(t + 1)
+                if sub is not None and (rem_budget is None or rem_budget > 1e-6):
+                    fb_sub = copy.deepcopy(sub)
+                    fb_sub["warehouse_capacity"] = float(sub["warehouse_capacity"]) * 0.90
+                    for sku, raw_d in zip(fb_sub["skus"], raw_preds):
+                        sku["demand"] = raw_d
+                    fb_res = solve_heuristic_baseline(fb_sub)
+                    if fb_res.get("success") and fb_res.get("q") is not None and float(np.sum(fb_res["q"][:, :, 0])) > 0.0:
+                        q_t = fb_res["q"][:, :, 0]
+                        fallback_weeks.append(t + 1)
+            if q_t is not None:
+                q_rh[:, :, t] = q_t
+                purchase_t = float(np.sum(q_t * (a_act["p_mults"][:, None] * a_act["base_costs"][None, :])))
+                eps_t = _order_eps(q_t, moq_mat)
+                delta_t = (q_t > eps_t).astype(float)
+                if joint_rep:
+                    z_t = (np.sum(delta_t, axis=1) > 0).astype(float)
+                    fixed_t = float(np.dot(z_t, a_act["k_costs"]) + np.sum(delta_t * a_act["line_costs"][:, None]))
+                else:
+                    fixed_t = float(np.sum(delta_t * a_act["k_costs"][:, None]))
+                cum_spend += purchase_t + fixed_t
+                for s_idx, lead in enumerate(a_act["leads"]):
+                    if t + lead < T:
+                        arrivals_sched[:, t + lead] += q_t[s_idx]
+        else:
+            weekly_solve_times.append(0.0)
+            weekly_achieved_gaps.append(None)
+        net_inv = net_inv + arrivals_sched[:, t] - a_act["demands"][:, t]
+    valid_gaps = [g for g in weekly_achieved_gaps if g is not None]
+    return {
+        **evaluate_plan(act_data, q_rh),
+        "failed_weeks": failed_weeks,
+        "fallback_weeks": fallback_weeks,
+        "weekly_solve_times": weekly_solve_times,
+        "weekly_achieved_gaps": weekly_achieved_gaps,
+        "max_weekly_solve_time_sec": float(max(weekly_solve_times)) if weekly_solve_times else 0.0,
+        "max_weekly_achieved_gap": float(max(valid_gaps)) if valid_gaps else None,
+    }
+
+
+def solve_rolling_horizon_baseline(act_data: dict, cluster_series: dict, cluster_exog: dict, fc: dict, train_weeks: int, use_silver_meal: bool = False, strict_future_exog: bool = True, price_col_idx: dict[str, int | None] | None = None) -> dict:
+    a_act = extract_arrays(act_data)
+    S, N, T = a_act["S"], a_act["N"], a_act["T"]
+    min_lead = min(a_act["leads"])
+    q_rh = np.zeros((S, N, T), dtype=float)
+    net_inv = a_act["inits"] - a_act["init_bo"]
+    arrivals_sched = a_act["in_transit"].copy()
+    cum_spend = 0.0
+    tot_budget = act_data.get("total_budget")
+    joint_rep = a_act["joint_replenishment"]
+    moq_mat = a_act["moq_mults"][:, None] * a_act["base_moqs"][None, :]
+    solver_fn = solve_silver_meal_baseline if use_silver_meal else solve_heuristic_baseline
+    for t in range(T):
+        if t + min_lead < T:
+            rem_budget = None if tot_budget is None else float(tot_budget) - cum_spend
+            if rem_budget is None or rem_budget > 1e-6:
                 rem = T - t
                 sub = copy.deepcopy(act_data)
                 sub["horizon"] = rem
@@ -559,30 +684,31 @@ def solve_rolling_horizon_pto(act_data: dict, cluster_series: dict, cluster_exog
                     cid = sku["id"]
                     spec = fc["model_specs"][cid]
                     exog = np.asarray(cluster_exog[cid], dtype=float) if cluster_exog and cid in cluster_exog else None
-                    pred_rem = _fit_forecast_candidate(np.asarray(cluster_series[cid], dtype=float), train_weeks + t, rem, spec, exog=exog)
-                    sku["demand"] = np.round(pred_rem + float(fc["cost_aware_shifts"].get(cid, 0.0)), 2).tolist()
+                    p_idx = price_col_idx.get(cid) if price_col_idx else None
+                    mask_cols = (int(p_idx),) if (strict_future_exog and p_idx is not None) else ()
+                    pred_rem = _fit_forecast_candidate(np.asarray(cluster_series[cid], dtype=float), train_weeks + t, rem, spec, exog=exog, mask_future_exog_cols=mask_cols)
+                    sku["demand"] = np.round(pred_rem, 2).tolist()
                     sku["initial_inventory"] = max(0.0, float(net_inv[i]))
                     sku["initial_backorder"] = max(0.0, float(-net_inv[i]))
                     sku["in_transit"] = arrivals_sched[i, t:T].tolist()
-                sub_res = solve_milp(sub, max(mip_rel_gap, 0.015), min(time_limit, 4.0), use_cache=False)
-            if sub_res.get("success"):
-                q_t = sub_res["q"][:, :, 0]
-                q_rh[:, :, t] = q_t
-                purchase_t = float(np.sum(q_t * (a_act["p_mults"][:, None] * a_act["base_costs"][None, :])))
-                delta_t = (q_t > 1e-6).astype(float)
-                if joint_rep:
-                    z_t = (np.sum(delta_t, axis=1) > 0).astype(float)
-                    fixed_t = float(np.dot(z_t, a_act["k_costs"]) + np.sum(delta_t * a_act["line_costs"][:, None]))
-                else:
-                    fixed_t = float(np.sum(delta_t * a_act["k_costs"][:, None]))
-                cum_spend += purchase_t + fixed_t
-                for s_idx, lead in enumerate(a_act["leads"]):
-                    if t + lead < T:
-                        arrivals_sched[:, t + lead] += q_t[s_idx]
-            else:
-                failed_weeks.append(t + 1)
+                sub_res = solver_fn(sub)
+                if sub_res.get("q") is not None:
+                    q_t = sub_res["q"][:, :, 0]
+                    q_rh[:, :, t] = q_t
+                    purchase_t = float(np.sum(q_t * (a_act["p_mults"][:, None] * a_act["base_costs"][None, :])))
+                    eps_t = _order_eps(q_t, moq_mat)
+                    delta_t = (q_t > eps_t).astype(float)
+                    if joint_rep:
+                        z_t = (np.sum(delta_t, axis=1) > 0).astype(float)
+                        fixed_t = float(np.dot(z_t, a_act["k_costs"]) + np.sum(delta_t * a_act["line_costs"][:, None]))
+                    else:
+                        fixed_t = float(np.sum(delta_t * a_act["k_costs"][:, None]))
+                    cum_spend += purchase_t + fixed_t
+                    for s_idx, lead in enumerate(a_act["leads"]):
+                        if t + lead < T:
+                            arrivals_sched[:, t + lead] += q_t[s_idx]
         net_inv = net_inv + arrivals_sched[:, t] - a_act["demands"][:, t]
-    return {**evaluate_plan(act_data, q_rh), "failed_weeks": failed_weeks}
+    return evaluate_plan(act_data, q_rh)
 
 
 def _build_sku_breakdown(act_data: dict, fc: dict, pto_act: dict, rh_act: dict, currency_unit: str | None = None) -> pd.DataFrame:
@@ -604,18 +730,59 @@ def _build_sku_breakdown(act_data: dict, fc: dict, pto_act: dict, rh_act: dict, 
     return pd.DataFrame(rows)
 
 
-def disaggregate_cluster_orders(q: np.ndarray, data: dict, history_df: pd.DataFrame, seg: dict, train_weeks: int, start_week: int = 1, recent_window: int = 12) -> pd.DataFrame:
+def _consolidate_sku_allocs(allocs: list[int], weights: list[float], eff_moqs: list[float], eff_packs: list[int], target_int: int) -> list[int]:
+    out = [int(a) for a in allocs]
+    n = len(out)
+    for idx in range(n):
+        ps = eff_packs[idx]
+        if ps > 0 and out[idx] > 0:
+            out[idx] = (out[idx] // ps) * ps
+    for _ in range(n):
+        viol = [idx for idx in range(n) if 0 < out[idx] < eff_moqs[idx] - 1e-6]
+        if not viol:
+            break
+        src = min(viol, key=lambda idx: (out[idx], weights[idx]))
+        freed = out[src]
+        out[src] = 0
+        rem_cap = target_int - sum(out)
+        if rem_cap <= 0 or freed <= 0:
+            continue
+        donors = sorted([idx for idx in range(n) if idx != src and out[idx] > 0], key=lambda idx: (-weights[idx], idx))
+        if not donors:
+            donors = sorted([idx for idx in range(n) if idx != src and out[idx] + rem_cap >= eff_moqs[idx] - 1e-6], key=lambda idx: (-weights[idx], idx))
+        for dst in donors:
+            if rem_cap <= 0:
+                break
+            ps = eff_packs[dst]
+            add_qty = (rem_cap // ps) * ps if ps > 0 else rem_cap
+            if add_qty <= 0:
+                continue
+            if out[dst] + add_qty >= eff_moqs[dst] - 1e-6:
+                out[dst] += add_qty
+                rem_cap -= add_qty
+    return out
+
+
+def disaggregate_cluster_orders(q: np.ndarray, data: dict, history_df: pd.DataFrame, seg: dict, train_weeks: int, start_week: int = 1, recent_window: int = 12, scale_to_base: bool | None = None, enforce_sku_lot_rules: bool = False) -> pd.DataFrame:
     feat_df = seg["sku_features_df"]
+    scale_factors = seg.get("cluster_scale_factors", {})
+    has_nonunit_scale = any(abs(float(v) - 1.0) > 1e-6 for v in scale_factors.values())
+    is_scaled = has_nonunit_scale if scale_to_base is None else (bool(scale_to_base) and has_nonunit_scale)
+    order_mode_label = "Scaled Demo" if is_scaled else "Production PO"
     min_w = int(history_df["week"].min())
     tr_end = min_w + int(train_weeks)
     tr_df = history_df[(history_df["week"] >= min_w) & (history_df["week"] < tr_end)]
     sku_med_prices = tr_df.groupby("sku_id")["unit_price"].median().to_dict()
     has_unit_cost = "unit_cost" in tr_df.columns
     sku_med_costs = tr_df.groupby("sku_id")["unit_cost"].median().to_dict() if has_unit_cost else {}
+    has_sku_moq = "moq" in tr_df.columns
+    sku_med_moqs = tr_df.groupby("sku_id")["moq"].median().to_dict() if has_sku_moq else {}
+    has_sku_pack = "pack_size" in tr_df.columns
+    sku_med_packs = tr_df.groupby("sku_id")["pack_size"].median().to_dict() if has_sku_pack else {}
     rec_start = max(min_w, tr_end - min(int(recent_window), int(train_weeks)))
     rec_df = history_df[(history_df["week"] >= rec_start) & (history_df["week"] < tr_end)]
     rec_means = rec_df.groupby("sku_id")["demand"].mean().to_dict()
-    cluster_weights: dict[str, list[tuple[str, str, float, float, float | None]]] = {}
+    cluster_weights: dict[str, list[tuple[str, str, float, float, float | None, float | None, int | None]]] = {}
     for c_id in [s["id"] for s in data["skus"]]:
         sub = feat_df[feat_df["cluster_sku"] == c_id]
         if sub.empty:
@@ -634,6 +801,8 @@ def disaggregate_cluster_orders(q: np.ndarray, data: dict, history_df: pd.DataFr
                 w,
                 float(sku_med_prices.get(r["sku_id"], r["unit_price"])),
                 float(sku_med_costs[r["sku_id"]]) if has_unit_cost and r["sku_id"] in sku_med_costs else None,
+                float(sku_med_moqs[r["sku_id"]]) if has_sku_moq and r["sku_id"] in sku_med_moqs else None,
+                int(round(float(sku_med_packs[r["sku_id"]]))) if has_sku_pack and r["sku_id"] in sku_med_packs and float(sku_med_packs[r["sku_id"]]) > 0 else None,
             )
             for (_, r), w in zip(sub.iterrows(), weights)
         ]
@@ -658,29 +827,43 @@ def disaggregate_cluster_orders(q: np.ndarray, data: dict, history_df: pd.DataFr
                 items = cluster_weights.get(c_id, [])
                 if not items:
                     continue
-                exact = [target_int * w for _, _, w, _, _ in items]
+                exact = [target_int * w for _, _, w, _, _, _, _ in items]
                 allocs = [int(np.floor(x)) for x in exact]
                 rem = target_int - sum(allocs)
                 if rem > 0:
                     order_idx = sorted(range(len(items)), key=lambda idx: (-(exact[idx] - allocs[idx]), -items[idx][2], items[idx][0]))
                     for idx in order_idx[:rem]:
                         allocs[idx] += 1
-                for (kid, cat, w, sku_price, sku_cost), aq in zip(items, allocs):
+                eff_moqs = [float(item[5]) if item[5] is not None else cluster_moq for item in items]
+                eff_packs = [int(item[6]) if item[6] is not None else ps_int for item in items]
+                if enforce_sku_lot_rules:
+                    allocs = _consolidate_sku_allocs(allocs, [item[2] for item in items], eff_moqs, eff_packs, target_int)
+                for (kid, cat, w, sku_price, sku_cost, _, _), aq, eff_moq, eff_pack in zip(items, allocs, eff_moqs, eff_packs):
                     if aq > 0:
+                        sf = float(scale_factors.get(c_id, 1.0))
+                        unscaled_est_qty = int(round(aq / sf)) if sf > 1e-9 else int(aq)
+                        sku_price_r = round(sku_price, 2)
                         if sku_cost is not None:
                             uc = round(sku_cost * float(sup["price_multiplier"]), 2)
                             cost_basis = "CSV unit_cost"
+                            margin_warn = "Negative Margin (Cost > Price)" if uc > sku_price_r + 1e-9 else "OK"
+                        elif is_scaled:
+                            uc = round(float(sku["base_unit_cost"]) * float(sup["price_multiplier"]), 2)
+                            cost_basis = "Scaled Demo Benchmark (Non-Comparable)"
+                            margin_warn = "N/A (Scaled Demo Mode)"
                         else:
                             uc = round(float(sku["base_unit_cost"]) * float(sup["price_multiplier"]), 2)
                             cost_basis = "Cluster Standard Cost"
+                            margin_warn = "Negative Margin (Cost > Price)" if uc > sku_price_r + 1e-9 else "OK"
                         advisories = []
-                        if aq < cluster_moq - 1e-6:
-                            advisories.append(f"SKU qty < Cluster MOQ ({cluster_moq:.0f})")
-                        if ps_int > 0 and (aq % ps_int != 0):
-                            advisories.append(f"Not multiple of Pack ({ps_int})")
-                        advisory_str = "; ".join(advisories) if advisories else "OK"
-                        sku_price_r = round(sku_price, 2)
-                        margin_warn = "Negative Margin (Cost > Price)" if uc > sku_price_r + 1e-9 else "OK"
+                        if aq < eff_moq - 1e-6:
+                            advisories.append(f"SKU qty < Cluster MOQ ({eff_moq:.0f})")
+                        if eff_pack > 0 and (aq % eff_pack != 0):
+                            advisories.append(f"Not multiple of Pack ({eff_pack})")
+                        if advisories:
+                            advisory_str = ("Scaled Demo: " if is_scaled else "") + "; ".join(advisories)
+                        else:
+                            advisory_str = "OK"
                         rows.append({
                             "Order Week": f"Wk {start_week + t}",
                             "Arrival Week": f"Wk {start_week + t + lead}",
@@ -688,9 +871,12 @@ def disaggregate_cluster_orders(q: np.ndarray, data: dict, history_df: pd.DataFr
                             "Cluster Group": c_id,
                             "SKU ID": kid,
                             "Category": cat,
+                            "Order Mode": order_mode_label,
+                            "Scale Factor": round(sf, 6),
                             "Cluster Qty": target_int,
                             "Weight (%)": round(w * 100.0, 2),
                             "Allocated Qty": int(aq),
+                            "Unscaled Est Qty": unscaled_est_qty,
                             "Median Retail Price": sku_price_r,
                             "Est Unit Cost": uc,
                             "Cost Basis": cost_basis,
@@ -698,7 +884,7 @@ def disaggregate_cluster_orders(q: np.ndarray, data: dict, history_df: pd.DataFr
                             "MOQ / Pack Advisory": advisory_str,
                             "Margin Warning": margin_warn,
                         })
-    cols = ["Order Week", "Arrival Week", "Supplier", "Cluster Group", "SKU ID", "Category", "Cluster Qty", "Weight (%)", "Allocated Qty", "Median Retail Price", "Est Unit Cost", "Cost Basis", "Est Purchase Spend", "MOQ / Pack Advisory", "Margin Warning"]
+    cols = ["Order Week", "Arrival Week", "Supplier", "Cluster Group", "SKU ID", "Category", "Order Mode", "Scale Factor", "Cluster Qty", "Weight (%)", "Allocated Qty", "Unscaled Est Qty", "Median Retail Price", "Est Unit Cost", "Cost Basis", "Est Purchase Spend", "MOQ / Pack Advisory", "Margin Warning"]
     return pd.DataFrame(rows, columns=cols)
 
 
@@ -711,14 +897,16 @@ def _prepare_pto_inputs(history_df: pd.DataFrame | None, base_data: dict | None)
     return df, data, horizon, total_weeks, p_lead, cost_ratios
 
 
-def run_predict_then_optimize(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_limit: float = 60.0, history_df: pd.DataFrame | None = None, base_data: dict | None = None, scale_to_base: bool = True, strict_future_exog: bool = True) -> dict:
+def run_predict_then_optimize(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_limit: float = 60.0, history_df: pd.DataFrame | None = None, base_data: dict | None = None, scale_to_base: bool = True, strict_future_exog: bool = True, block_on_scale_mismatch: bool = True, enforce_sku_lot_rules: bool = False) -> dict:
     history_df, base_data, horizon, total_weeks, p_lead, cost_ratios = _prepare_pto_inputs(history_df, base_data)
     train_weeks = total_weeks - horizon
     if train_weeks < 24:
         return {"success": False, "message": f"History needs at least {horizon + 24} weeks (got {total_weeks})."}
     seg = segment_skus(history_df, train_weeks=train_weeks, base_data=base_data, scale_to_base=scale_to_base, strict_future_exog=strict_future_exog)
     scale_warnings = detect_scale_mismatch(seg["cluster_series"], base_data, train_weeks=train_weeks, scale_to_base=scale_to_base)
-    fc = forecast_cluster_demands(seg["cluster_series"], train_weeks=train_weeks, horizon=horizon, service_level=service_level, lead_times={s["id"]: p_lead for s in base_data["skus"]}, cluster_exog=seg.get("cluster_exog"), cost_ratios=cost_ratios)
+    if not scale_to_base and block_on_scale_mismatch and scale_warnings:
+        return {"success": False, "blocked_reason": "scale_mismatch", "message": "Production PO blocked due to scale mismatch: " + " | ".join(scale_warnings), "scale_warnings": scale_warnings}
+    fc = forecast_cluster_demands(seg["cluster_series"], train_weeks=train_weeks, horizon=horizon, service_level=service_level, lead_times={s["id"]: p_lead for s in base_data["skus"]}, cluster_exog=seg.get("cluster_exog"), cost_ratios=cost_ratios, strict_future_exog=strict_future_exog, price_col_idx=seg.get("exog_price_col_idx"))
     fc_data, act_data = copy.deepcopy(base_data), copy.deepcopy(base_data)
     for sf, sa in zip(fc_data["skus"], act_data["skus"]):
         cid = sf["id"]
@@ -731,21 +919,37 @@ def run_predict_then_optimize(service_level: float = 0.95, mip_rel_gap: float = 
         failed_data = fc_data if not pto_plan.get("success") else act_data
         return {"success": False, "message": pto_plan.get("message") or oracle_act.get("message") or "MILP solve failed", "failed_data": failed_data}
     pto_act = evaluate_plan(act_data, pto_plan["q"])
-    rh_act = solve_rolling_horizon_pto(act_data, seg["cluster_series"], seg.get("cluster_exog", {}), fc, train_weeks=train_weeks, mip_rel_gap=max(mip_rel_gap, 0.015), time_limit=min(time_limit, 4.0))
+    rh_act = solve_rolling_horizon_pto(act_data, seg["cluster_series"], seg.get("cluster_exog", {}), fc, train_weeks=train_weeks, mip_rel_gap=max(mip_rel_gap, 0.015), time_limit=min(time_limit, 4.0), strict_future_exog=strict_future_exog, price_col_idx=seg.get("exog_price_col_idx"))
+    rh_base_act = solve_rolling_horizon_baseline(act_data, seg["cluster_series"], seg.get("cluster_exog", {}), fc, train_weeks=train_weeks, use_silver_meal=False, strict_future_exog=strict_future_exog, price_col_idx=seg.get("exog_price_col_idx"))
+    rh_sm_act = solve_rolling_horizon_baseline(act_data, seg["cluster_series"], seg.get("cluster_exog", {}), fc, train_weeks=train_weeks, use_silver_meal=True, strict_future_exog=strict_future_exog, price_col_idx=seg.get("exog_price_col_idx"))
     sku_breakdown_df = _build_sku_breakdown(act_data, fc, pto_act, rh_act)
-    disaggregated_orders_df = disaggregate_cluster_orders(rh_act["q"], act_data, history_df, seg, train_weeks=train_weeks, start_week=train_weeks + 1)
+    disaggregated_orders_df = disaggregate_cluster_orders(rh_act["q"], act_data, history_df, seg, train_weeks=train_weeks, start_week=train_weeks + 1, scale_to_base=scale_to_base, enforce_sku_lot_rules=enforce_sku_lot_rules)
+    order_mode = "scaled_demo" if (scale_to_base and any(abs(float(v) - 1.0) > 1e-6 for v in seg["cluster_scale_factors"].values())) else "production_po"
     sav, vpi = base_act["total_cost"] - pto_act["total_cost"], pto_act["total_cost"] - oracle_act["total_cost"]
     rh_sav, rh_vpi = base_act["total_cost"] - rh_act["total_cost"], rh_act["total_cost"] - oracle_act["total_cost"]
+    rh_sav_base = rh_base_act["total_cost"] - rh_act["total_cost"]
+    rh_sav_sm = rh_sm_act["total_cost"] - rh_act["total_cost"]
     return {
-        "success": True, "train_weeks": train_weeks, "horizon": horizon, "segmentation": seg, "forecasting": fc,
-        "baseline_on_actual": base_act, "pto_on_actual": pto_act, "rolling_pto_on_actual": rh_act, "oracle_on_actual": oracle_act,
+        "success": True, "train_weeks": train_weeks, "horizon": horizon, "order_mode": order_mode, "segmentation": seg, "forecasting": fc,
+        "baseline_on_actual": base_act, "pto_on_actual": pto_act, "rolling_pto_on_actual": rh_act,
+        "rolling_baseline_on_actual": rh_base_act, "rolling_silver_meal_on_actual": rh_sm_act,
+        "oracle_on_actual": oracle_act,
         "pto_feasible": is_plan_feasible(pto_act),
         "rolling_pto_feasible": is_plan_feasible(rh_act),
         "baseline_feasible": is_plan_feasible(base_act),
+        "rolling_baseline_feasible": is_plan_feasible(rh_base_act),
+        "rolling_silver_meal_feasible": is_plan_feasible(rh_sm_act),
         "rh_failed_weeks": list(rh_act.get("failed_weeks", [])),
+        "rh_fallback_weeks": list(rh_act.get("fallback_weeks", [])),
+        "rh_weekly_solve_times": list(rh_act.get("weekly_solve_times", [])),
+        "rh_weekly_achieved_gaps": list(rh_act.get("weekly_achieved_gaps", [])),
+        "rh_max_weekly_solve_time_sec": rh_act.get("max_weekly_solve_time_sec", 0.0),
+        "rh_max_weekly_achieved_gap": rh_act.get("max_weekly_achieved_gap"),
         "savings_vs_baseline": float(sav), "savings_vs_baseline_pct": float(sav / base_act["total_cost"] * 100.0) if base_act["total_cost"] > 0 else 0.0,
         "vpi_regret": float(vpi), "vpi_regret_pct": float(vpi / oracle_act["total_cost"] * 100.0) if oracle_act["total_cost"] > 0 else 0.0,
         "rolling_savings_vs_baseline": float(rh_sav), "rolling_savings_vs_baseline_pct": float(rh_sav / base_act["total_cost"] * 100.0) if base_act["total_cost"] > 0 else 0.0,
+        "rolling_savings_vs_rh_baseline": float(rh_sav_base), "rolling_savings_vs_rh_baseline_pct": float(rh_sav_base / rh_base_act["total_cost"] * 100.0) if rh_base_act["total_cost"] > 0 else 0.0,
+        "rolling_savings_vs_rh_silver_meal": float(rh_sav_sm), "rolling_savings_vs_rh_silver_meal_pct": float(rh_sav_sm / rh_sm_act["total_cost"] * 100.0) if rh_sm_act["total_cost"] > 0 else 0.0,
         "rolling_vpi_regret": float(rh_vpi), "rolling_vpi_regret_pct": float(rh_vpi / oracle_act["total_cost"] * 100.0) if oracle_act["total_cost"] > 0 else 0.0,
         "sku_breakdown_df": sku_breakdown_df,
         "disaggregated_orders_df": disaggregated_orders_df,
@@ -754,13 +958,15 @@ def run_predict_then_optimize(service_level: float = 0.95, mip_rel_gap: float = 
     }
 
 
-def run_live_plan(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_limit: float = 60.0, history_df: pd.DataFrame | None = None, base_data: dict | None = None, scale_to_base: bool = True, strict_future_exog: bool = True, warehouse_buffer_pct: float = 0.0) -> dict:
+def run_live_plan(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_limit: float = 60.0, history_df: pd.DataFrame | None = None, base_data: dict | None = None, scale_to_base: bool = True, strict_future_exog: bool = True, warehouse_buffer_pct: float = 0.0, block_on_scale_mismatch: bool = True, enforce_sku_lot_rules: bool = False) -> dict:
     history_df, base_data, horizon, total_weeks, p_lead, cost_ratios = _prepare_pto_inputs(history_df, base_data)
     if total_weeks < 24:
         return {"success": False, "message": f"History needs at least 24 weeks for live planning (got {total_weeks})."}
     buf = min(max(float(warehouse_buffer_pct), 0.0), 0.50)
     seg = segment_skus(history_df, train_weeks=total_weeks, base_data=base_data, scale_to_base=scale_to_base, strict_future_exog=strict_future_exog)
     scale_warnings = detect_scale_mismatch(seg["cluster_series"], base_data, train_weeks=total_weeks, scale_to_base=scale_to_base)
+    if not scale_to_base and block_on_scale_mismatch and scale_warnings:
+        return {"success": False, "blocked_reason": "scale_mismatch", "message": "Live Production PO blocked due to scale mismatch: " + " | ".join(scale_warnings), "scale_warnings": scale_warnings}
     exog_cols = [c for c in EXOG_COLS if c in history_df.columns]
     hol_idx = exog_cols.index("is_holiday") if "is_holiday" in exog_cols else -1
     ext_series, ext_exog = {}, {}
@@ -777,7 +983,7 @@ def run_live_plan(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_l
                 if 0 <= src < len(ex):
                     fut_ex[k, hol_idx] = ex[src, hol_idx]
         ext_exog[c_id] = np.vstack([ex, fut_ex]) if ex.shape[1] > 0 else np.zeros((total_weeks + horizon, 0), dtype=float)
-    fc = forecast_cluster_demands(ext_series, train_weeks=total_weeks, horizon=horizon, service_level=service_level, lead_times={s["id"]: p_lead for s in base_data["skus"]}, cluster_exog=ext_exog, cost_ratios=cost_ratios, live_mode=True)
+    fc = forecast_cluster_demands(ext_series, train_weeks=total_weeks, horizon=horizon, service_level=service_level, lead_times={s["id"]: p_lead for s in base_data["skus"]}, cluster_exog=ext_exog, cost_ratios=cost_ratios, live_mode=True, strict_future_exog=strict_future_exog, price_col_idx=seg.get("exog_price_col_idx"))
     live_data = copy.deepcopy(base_data)
     if buf > 0.0:
         nominal_w_max = float(live_data["warehouse_capacity"])
@@ -792,11 +998,12 @@ def run_live_plan(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_l
     live_plan = solve_milp(live_data, mip_rel_gap=mip_rel_gap, time_limit=time_limit)
     if not live_plan.get("success"):
         return {"success": False, "message": live_plan.get("message") or "Live MILP solve failed", "failed_data": live_data}
-    disaggregated_orders_df = disaggregate_cluster_orders(live_plan["q"], live_data, history_df, seg, train_weeks=total_weeks, start_week=total_weeks + 1)
+    disaggregated_orders_df = disaggregate_cluster_orders(live_plan["q"], live_data, history_df, seg, train_weeks=total_weeks, start_week=total_weeks + 1, scale_to_base=scale_to_base, enforce_sku_lot_rules=enforce_sku_lot_rules)
+    order_mode = "scaled_demo" if (scale_to_base and any(abs(float(v) - 1.0) > 1e-6 for v in seg["cluster_scale_factors"].values())) else "production_po"
     wk1_label = f"Wk {total_weeks + 1}"
     wk1_action_df = disaggregated_orders_df[disaggregated_orders_df["Order Week"] == wk1_label].reset_index(drop=True)
     return {
-        "success": True, "train_weeks": total_weeks, "horizon": horizon, "forecast_start_week": total_weeks + 1,
+        "success": True, "train_weeks": total_weeks, "horizon": horizon, "forecast_start_week": total_weeks + 1, "order_mode": order_mode,
         "warehouse_buffer_pct": buf, "effective_warehouse_capacity": float(live_data["warehouse_capacity"]),
         "segmentation": seg, "forecasting": fc, "live_data": live_data, "live_plan": live_plan,
         "disaggregated_orders_df": disaggregated_orders_df, "wk1_action_df": wk1_action_df,

@@ -157,7 +157,8 @@ def test_disaggregate_largest_remainder_and_sku_cost_basis() -> None:
         assert abs(float(row["Median Retail Price"]) - round(float(tr_med[row["SKU ID"]]), 2)) <= 1e-6
         expected_uc = round(cluster_base[row["Cluster Group"]] * sup_mult[row["Supplier"]], 2)
         assert abs(float(row["Est Unit Cost"]) - expected_uc) <= 1e-6
-        assert row["Cost Basis"] == "Cluster Standard Cost"
+        assert row["Cost Basis"] == "Scaled Demo Benchmark (Non-Comparable)"
+        assert row["Order Mode"] == "Scaled Demo"
 
     df_with_cost = df.copy()
     df_with_cost["unit_cost"] = (df_with_cost["unit_price"] * 0.55).round(2)
