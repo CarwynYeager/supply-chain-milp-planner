@@ -266,7 +266,9 @@ def build_star_schema(
     cluster_by_id = {s["id"]: s for s in act_data["skus"]}
 
     dim_sku_rows: list[tuple] = []
+    known_skus: set[str] = set()
     for kid in sorted(sku_feat.index.astype(str)):
+        known_skus.add(kid)
         row = sku_feat.loc[kid]
         cid = str(row["cluster_sku"])
         c_cfg = cluster_by_id[cid]
@@ -285,6 +287,26 @@ def build_star_schema(
             float(c_cfg["base_moq"]),
             float(c_cfg.get("pack_size", 0.0) or 0.0),
         ))
+    fallback_cid = act_data["skus"][-1]["id"]
+    fallback_cfg = cluster_by_id[fallback_cid]
+    hist_skus = sorted({str(s) for s in hist["sku_id"].astype(str).unique()} - known_skus)
+    if hist_skus:
+        cat_by_sku = hist.drop_duplicates("sku_id").set_index(hist.drop_duplicates("sku_id")["sku_id"].astype(str))["category"].to_dict() if "category" in hist.columns else {}
+        for kid in hist_skus:
+            cat = str(cat_by_sku.get(kid, "Unknown") or "Unknown")
+            dim_sku_rows.append((
+                kid,
+                f"{cat} ({kid})",
+                fallback_cid,
+                cat,
+                "C",
+                "Z",
+                float(fallback_cfg["base_unit_cost"]),
+                float(fallback_cfg["volume"]),
+                float(fallback_cfg["safety_stock"]),
+                float(fallback_cfg["base_moq"]),
+                float(fallback_cfg.get("pack_size", 0.0) or 0.0),
+            ))
 
     dim_supplier_rows = [
         (

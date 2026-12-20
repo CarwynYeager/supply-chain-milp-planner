@@ -14,8 +14,9 @@ import pandas as pd
 import pytest
 
 from app import PRESETS, _matches_preset, _no_policy, _parse_json_upload
-from src.baseline import solve_heuristic_baseline
+from src.baseline import solve_heuristic_baseline, solve_silver_meal_baseline
 from src.model import (
+    _effective_order_steps,
     diagnose_infeasibility,
     evaluate_plan,
     is_plan_feasible,
@@ -31,6 +32,7 @@ from src.predict_optimize import (
     load_retail_history,
     normalize_retail_history_df,
     run_predict_then_optimize,
+    solve_rolling_horizon_baseline,
     validate_retail_history,
 )
 from src.reporting import (
@@ -41,7 +43,15 @@ from src.reporting import (
     _to_json,
 )
 from src.star_schema import STAR_SCHEMA_TABLES, build_star_schema
-from src.stress_test import _run_pair, mutate_scenario
+from src.stress_test import (
+    _run_pair,
+    mutate_scenario,
+    run_demand_surge_scenario,
+    run_disruption_scenario,
+    run_fixed_cost_monotonicity,
+    run_service_cost_tradeoff,
+    run_stress_suite,
+)
 
 
 def _two_by_two_data(
@@ -1162,3 +1172,246 @@ def test_prop_disaggregate_cluster_cost_ratio_and_margin_warning_guard(
         else:
             assert row["Cost Basis"] == "Cluster Standard Cost"
             assert row["Margin Warning"] == "N/A (No CSV unit_cost)"
+
+
+@settings(max_examples=ex(20), deadline=None)
+@given(
+    joint_rep=st.booleans(),
+    peak_cap=st.booleans(),
+    int_ord=st.booleans(),
+    pack_size=st.sampled_from([None, 0.5, 2.0, 3.0]),
+    weekly_budget=st.sampled_from([None, 500.0, 5000.0]),
+    total_budget=st.sampled_from([None, 1500.0, 15000.0]),
+    h_cost=st.sampled_from([0.0, 0.5, 2.0]),
+    k_cost=st.sampled_from([0.0, 20.0, 150.0]),
+)
+def test_prop_silver_meal_baseline_universal_feasibility_and_parity(
+    joint_rep: bool,
+    peak_cap: bool,
+    int_ord: bool,
+    pack_size: float | None,
+    weekly_budget: float | None,
+    total_budget: float | None,
+    h_cost: float,
+    k_cost: float,
+) -> None:
+    data = _two_by_two_data(
+        horizon=4,
+        joint_replenishment=joint_rep,
+        enforce_peak_receipt_cap=peak_cap,
+        integer_orders=int_ord,
+        pack_size=pack_size,
+        weekly_budget=weekly_budget,
+        total_budget=total_budget,
+        w_max=100.0,
+    )
+    for sku in data["skus"]:
+        sku["holding_cost"] = h_cost
+    for sup in data["suppliers"]:
+        sup["fixed_order_cost"] = k_cost
+    res = solve_silver_meal_baseline(data)
+    assert res["success"] is True
+    assert math.isfinite(res["total_cost"]) and res["total_cost"] >= 0.0
+    assert res["supplier_cap_ok"] is True
+    assert res["warehouse_ok"] is True
+    assert res["peak_receipt_ok"] is True
+    assert res["moq_ok"] is True
+    assert res["pack_ok"] is True
+    assert res["budget_ok"] is True
+    ev = evaluate_plan(data, res["q"])
+    assert res["total_cost"] == pytest.approx(ev["total_cost"], abs=1e-6)
+
+
+@settings(max_examples=ex(10), deadline=None)
+@given(
+    f_lo=st.floats(min_value=0.0, max_value=0.95, allow_nan=False, allow_infinity=False),
+    f_delta=st.floats(min_value=0.0, max_value=0.5, allow_nan=False, allow_infinity=False),
+)
+def test_prop_min_fill_rate_validation_and_monotonicity(f_lo: float, f_delta: float) -> None:
+    f_lo = round(f_lo, 4)
+    f_hi = round(min(1.0, f_lo + f_delta), 4)
+    for bad_fr in [-0.1, 1.01, float("nan"), float("inf"), True, "0.9"]:
+        bad_data = _two_by_two_data(horizon=4)
+        bad_data["min_fill_rate"] = bad_fr
+        ok, _ = validate_sc_data(bad_data)
+        assert ok is False
+
+    d_lo = _two_by_two_data(horizon=4, init_invs=(0.0, 0.0))
+    d_lo["min_fill_rate"] = f_lo
+    d_hi = copy.deepcopy(d_lo)
+    d_hi["min_fill_rate"] = f_hi
+    ok_lo, _ = validate_sc_data(d_lo)
+    ok_hi, _ = validate_sc_data(d_hi)
+    assert ok_lo is True and ok_hi is True
+
+    r_hi = solve_milp(d_hi, mip_rel_gap=1e-4, time_limit=20.0)
+    r_lo = solve_milp(d_lo, mip_rel_gap=1e-4, time_limit=20.0)
+    if r_hi.get("success"):
+        assert r_lo.get("success") is True
+        assert r_lo["fill_rate_ok"] is True and r_hi["fill_rate_ok"] is True
+        assert r_lo["fill_rate"] >= f_lo - 1e-6
+        assert r_hi["fill_rate"] >= f_hi - 1e-6
+        assert r_lo["total_cost"] <= r_hi["total_cost"] + 1e-2
+
+
+@settings(max_examples=ex(40), deadline=None)
+@given(
+    ps=st.one_of(
+        st.sampled_from([0.123456, 0.3333, 0.25, 1.5, 4.0, 0.000125]),
+        st.floats(min_value=0.01, max_value=25.0, allow_nan=False, allow_infinity=False).map(lambda x: round(x, 6)),
+    ),
+    int_ord=st.booleans(),
+)
+def test_prop_effective_order_steps_decimal_pack_size_parity(ps: float, int_ord: bool) -> None:
+    steps, is_int = _effective_order_steps(np.array([ps], dtype=float), int_ord)
+    assert steps[0] > 0.0
+    assert bool(is_int[0]) is True
+    ratio = steps[0] / ps
+    assert abs(ratio - round(ratio)) <= 1e-4
+    if int_ord:
+        assert abs(steps[0] - round(steps[0])) <= 1e-6
+
+
+@settings(max_examples=ex(12), deadline=None)
+@given(
+    delta=st.floats(min_value=0.5, max_value=10.0, allow_nan=False, allow_infinity=False),
+    t0=st.sampled_from([0, 1, 2]),
+    w_bud=st.sampled_from([None, 600.0]),
+    t_bud=st.sampled_from([None, 1800.0]),
+    fut_mult=st.floats(min_value=0.2, max_value=3.0, allow_nan=False, allow_infinity=False),
+)
+def test_prop_rolling_horizon_non_anticipativity_and_exog_no_leakage(
+    delta: float,
+    t0: int,
+    w_bud: float | None,
+    t_bud: float | None,
+    fut_mult: float,
+) -> None:
+    rng = np.random.default_rng(123)
+    s_base = 20.0 + 4.0 * np.sin(np.arange(36) * 0.4) + rng.normal(0.0, 1.0, size=36)
+    s_base = np.maximum(1.0, np.round(s_base, 2))
+    exog_a = np.column_stack([np.sin(np.arange(36) * 0.25)])
+    exog_b = exog_a.copy()
+    exog_b[24:, 0] += delta
+    fc_a = forecast_cluster_demands(
+        {"K1": s_base},
+        train_weeks=24,
+        horizon=6,
+        service_level=0.95,
+        cluster_exog={"K1": exog_a},
+        strict_future_exog=True,
+        price_col_idx={"K1": 0},
+    )
+    fc_b = forecast_cluster_demands(
+        {"K1": s_base},
+        train_weeks=24,
+        horizon=6,
+        service_level=0.95,
+        cluster_exog={"K1": exog_b},
+        strict_future_exog=True,
+        price_col_idx={"K1": 0},
+    )
+    assert np.allclose(fc_a["forecasts"]["K1"], fc_b["forecasts"]["K1"], atol=1e-9)
+    assert fc_a["safety_stocks"]["K1"] == pytest.approx(fc_b["safety_stocks"]["K1"], abs=1e-9)
+
+    act_a = _two_by_two_data(horizon=4, weekly_budget=w_bud, total_budget=t_bud)
+    act_b = copy.deepcopy(act_a)
+    for sku in act_b["skus"]:
+        for t in range(t0 + 1, 4):
+            sku["demand"][t] = round(float(sku["demand"][t]) * fut_mult, 2)
+    c_series = {"K1": np.full(28, 10.0), "K2": np.full(28, 8.0)}
+    c_exog = {"K1": np.zeros((28, 0)), "K2": np.zeros((28, 0))}
+    fc_rh = forecast_cluster_demands(c_series, train_weeks=24, horizon=4)
+    res_a = solve_rolling_horizon_baseline(act_a, c_series, c_exog, fc_rh, train_weeks=24)
+    res_b = solve_rolling_horizon_baseline(act_b, c_series, c_exog, fc_rh, train_weeks=24)
+    assert np.allclose(res_a["q"][:, :, : t0 + 1], res_b["q"][:, :, : t0 + 1], atol=1e-9)
+    for res in (res_a, res_b):
+        assert res["supplier_cap_ok"] is True
+        assert res["moq_ok"] is True
+        assert res["pack_ok"] is True
+        assert res["budget_ok"] is True
+        assert res["warehouse_ok"] is True
+
+
+@settings(max_examples=ex(6), deadline=None)
+@given(
+    k_cost=st.sampled_from([20.0, 50.0]),
+    h_cost=st.sampled_from([0.5, 1.5]),
+)
+def test_prop_stress_test_monotonicity_and_suite_parity(k_cost: float, h_cost: float) -> None:
+    data = _two_by_two_data(horizon=4, w_max=1e6)
+    for sup in data["suppliers"]:
+        sup["fixed_order_cost"] = k_cost
+    for sku in data["skus"]:
+        sku["holding_cost"] = h_cost
+
+    tradeoff = run_service_cost_tradeoff(data, multipliers=[0.5, 1.0, 1.5], mip_rel_gap=1e-4)
+    assert [r["safety_multiplier"] for r in tradeoff] == [0.5, 1.0, 1.5]
+    for row in tradeoff:
+        assert row["success"] is True
+        assert row["operating_cost"] + row["safety_stock_penalty"] == pytest.approx(row["total_cost"], abs=1e-6)
+
+    mono = run_fixed_cost_monotonicity(data, scale_low=0.5, scale_high=2.0, mip_rel_gap=1e-4)
+    assert mono["monotone_ok"] is True
+    assert mono["low"]["total_cost"] <= mono["mid"]["total_cost"] + 1e-2 <= mono["high"]["total_cost"] + 2e-2
+
+    suite = run_stress_suite(data, mip_rel_gap=1e-4, primary_supplier="S1")
+    dis_single = run_disruption_scenario(data, supplier_id="S1", capacity_factor=0.5, start_week=4, num_weeks=3, mip_rel_gap=1e-4)
+    sur_single = run_demand_surge_scenario(data, surge_factor=1.25, peak_weeks=(8, 9, 10, 11), mip_rel_gap=1e-4)
+    assert suite["disruption"]["milp"]["total_cost"] == pytest.approx(dis_single["milp"]["total_cost"], abs=1e-4)
+    assert suite["surge"]["milp"]["total_cost"] == pytest.approx(sur_single["milp"]["total_cost"], abs=1e-4)
+
+
+@settings(max_examples=ex(8), deadline=None)
+@given(n_cold=st.integers(min_value=1, max_value=3))
+def test_prop_star_schema_cold_start_sku_fk_and_inventory_parity(n_cold: int) -> None:
+    base = _two_by_two_data(horizon=4)
+    train_weeks = 24
+    rows_hist = []
+    for w in range(1, train_weeks + 5):
+        for s_idx in range(12):
+            rows_hist.append({
+                "week": w,
+                "sku_id": f"SKU_{s_idx + 1:02d}",
+                "category": "CatA" if s_idx < 6 else "CatB",
+                "demand": 5.0 + s_idx * 1.5 + (w % 3),
+                "unit_price": 15.0 + s_idx * 2.0,
+                "is_promo": 0,
+                "is_holiday": 0,
+            })
+        if w > train_weeks:
+            for c_idx in range(n_cold):
+                rows_hist.append({
+                    "week": w,
+                    "sku_id": f"COLD_{c_idx + 1}",
+                    "category": "ColdCat",
+                    "demand": 4.0 + c_idx,
+                    "unit_price": 15.0,
+                    "is_promo": 0,
+                    "is_holiday": 0,
+                })
+    hist_df = pd.DataFrame(rows_hist)
+    pto_res = run_predict_then_optimize(
+        service_level=0.95,
+        mip_rel_gap=0.01,
+        history_df=hist_df,
+        base_data=base,
+    )
+    assert pto_res["success"] is True
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = f"{tmp}/cold.sqlite"
+        out = build_star_schema(db_path, csv_dir=None, history_df=hist_df, base_data=base, pto_res=pto_res)
+        assert out["row_counts"]["fact_demand_history"] == len(hist_df)
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+            orphan_skus = conn.execute(
+                "SELECT DISTINCT sku_id FROM fact_demand_history WHERE sku_id NOT IN (SELECT sku_id FROM dim_sku)"
+            ).fetchall()
+            assert orphan_skus == []
+            ol_inv = conn.execute(
+                "SELECT COALESCE(SUM(ending_inv), 0) FROM fact_weekly_inventory WHERE scenario_id = 'SCEN_OL'"
+            ).fetchone()[0]
+            assert float(ol_inv) == pytest.approx(float(np.sum(pto_res["pto_on_actual"]["inventory"])), abs=0.05)
+        finally:
+            conn.close()

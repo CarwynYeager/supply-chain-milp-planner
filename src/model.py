@@ -138,9 +138,9 @@ def _effective_order_steps(pack_sizes: np.ndarray, integer_orders: bool) -> tupl
                 steps[i] = ps
                 is_int_ord[i] = True
             else:
-                frac = Fraction(ps).limit_denominator(10000)
+                frac = Fraction(str(round(ps, 6))).limit_denominator(1_000_000)
                 eff_step = float(frac.numerator)
-                if eff_step > 0.0 and abs(eff_step / ps - round(eff_step / ps)) <= 1e-6:
+                if eff_step > 0.0 and abs(eff_step / ps - round(eff_step / ps)) <= 1e-4:
                     steps[i] = eff_step
                     is_int_ord[i] = True
     return steps, is_int_ord
