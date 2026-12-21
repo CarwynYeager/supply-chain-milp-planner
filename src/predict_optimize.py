@@ -122,6 +122,49 @@ def _ridge_predict(model: tuple[np.ndarray, np.ndarray, np.ndarray, float], x_te
     return ((x_te - mean) / scale) @ w + intercept
 
 
+def _elastic_net_fit(
+    x_tr: np.ndarray,
+    y_tr: np.ndarray,
+    alpha: float = 0.5,
+    l1_ratio: float = 0.5,
+    max_iter: int = 2000,
+    tol: float = 1e-6,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    x_s, mean, scale = _standardize(x_tr)
+    n, p = x_s.shape
+    y_mean = float(np.mean(y_tr))
+    y_c = y_tr - y_mean
+    l1 = float(alpha) * float(l1_ratio)
+    l2 = float(alpha) * (1.0 - float(l1_ratio))
+    col_sq = np.sum(x_s * x_s, axis=0) / max(n, 1)
+    coef = np.zeros(p, dtype=float)
+    res = y_c.copy()
+    for _ in range(max_iter):
+        max_delta = 0.0
+        for j in range(p):
+            if col_sq[j] <= 1e-12:
+                continue
+            old_w = coef[j]
+            xj = x_s[:, j]
+            rho = float(np.dot(xj, res)) / max(n, 1) + col_sq[j] * old_w
+            if rho > l1:
+                new_w = (rho - l1) / (col_sq[j] + l2)
+            elif rho < -l1:
+                new_w = (rho + l1) / (col_sq[j] + l2)
+            else:
+                new_w = 0.0
+            delta = new_w - old_w
+            if delta != 0.0:
+                coef[j] = new_w
+                res -= xj * delta
+                abs_d = abs(delta)
+                if abs_d > max_delta:
+                    max_delta = abs_d
+        if max_delta < tol:
+            break
+    return mean, scale, coef, y_mean
+
+
 def generate_retail_history(path: Path = SYNTHETIC_HISTORY_PATH, seed: int = 42) -> pd.DataFrame:
     rng, n_weeks = np.random.default_rng(seed), 104
     weeks = np.arange(1, n_weeks + 1)
@@ -445,6 +488,9 @@ def _build_robust_candidates() -> list[dict]:
                 cands.append({"kind": "log_trend_fourier", "alpha": float(alpha), "decay": float(decay), "use_exog": bool(use_exog), "huber": True, "winz": True, "downweight_zero": True})
     for alpha in (3.0, 10.0, 30.0):
         cands.append({"kind": "lag_fourier", "alpha": float(alpha), "decay": 1.0, "use_exog": True, "huber": True, "winz": True, "downweight_zero": True})
+    for alpha in (0.5, 2.0):
+        for winz in (False, True):
+            cands.append({"kind": "elastic_net", "alpha": float(alpha), "l1_ratio": 0.5, "decay": 1.0, "use_exog": True, "huber": False, "winz": bool(winz), "downweight_zero": False})
     return cands
 
 
@@ -526,6 +572,19 @@ def _fit_forecast_candidate(s: np.ndarray, train_end: int, step_h: int, spec: di
         y_log = precomp["y_log_winz"] if use_pc else np.log1p(np.maximum(0.0, y_fit))
         pred_log = np.minimum(20.0, _ridge_predict(_w_ridge_fit(x_tr, y_log, alpha=alpha, weights=w, huber=huber), x_te))
         return np.maximum(0.0, np.expm1(pred_log))
+    if kind == "elastic_net":
+        s_fit = precomp["s_winz"] if use_pc else s.copy()
+        if not use_pc and winz:
+            s_fit[:train_end] = y_fit
+        t_lag = precomp["t_lag"] if use_pc else np.arange(12, train_end)
+        x_lag = precomp["lag_tr"] if (use_pc and use_exog) else _lag_mat(s_fit, t_lag, ex)
+        m = _elastic_net_fit(x_lag, s_fit[12:train_end], alpha=alpha, l1_ratio=float(spec.get("l1_ratio", 0.5)))
+        buf = np.empty(train_end + step_h, dtype=float)
+        buf[:train_end] = y_fit
+        for step in range(step_h):
+            idx = train_end + step
+            buf[idx] = max(0.0, float(_ridge_predict(m, _lag_mat(buf, np.array([idx]), ex))[0]))
+        return buf[train_end:]
     s_fit = precomp["s_winz"] if use_pc else s.copy()
     if not use_pc and winz:
         s_fit[:train_end] = y_fit

@@ -26,6 +26,12 @@ from src.model import (
 )
 from src.predict_optimize import (
     EXOG_COLS,
+    _build_orig_precomp,
+    _build_robust_candidates,
+    _elastic_net_fit,
+    _fit_forecast_candidate,
+    _ridge_predict,
+    _standardize,
     clean_retail_history_df,
     disaggregate_cluster_orders,
     forecast_cluster_demands,
@@ -1415,3 +1421,147 @@ def test_prop_star_schema_cold_start_sku_fk_and_inventory_parity(n_cold: int) ->
             assert float(ol_inv) == pytest.approx(float(np.sum(pto_res["pto_on_actual"]["inventory"])), abs=0.05)
         finally:
             conn.close()
+
+
+@settings(max_examples=ex(30), deadline=None)
+@given(
+    seed=st.integers(min_value=0, max_value=10000),
+    n=st.integers(min_value=8, max_value=40),
+    p=st.integers(min_value=1, max_value=8),
+    alpha=st.sampled_from([0.0, 1e-4, 0.25, 1.0, 5.0, 50.0]),
+    l1_ratio=st.sampled_from([0.0, 0.25, 0.5, 0.75, 1.0]),
+    const_col=st.booleans(),
+    const_y=st.booleans(),
+)
+def test_prop_elastic_net_kkt_stationarity_and_boundary_invariants(
+    seed: int,
+    n: int,
+    p: int,
+    alpha: float,
+    l1_ratio: float,
+    const_col: bool,
+    const_y: bool,
+) -> None:
+    rng = np.random.default_rng(seed)
+    x_tr = rng.normal(0.0, 2.0, size=(n, p))
+    if const_col:
+        x_tr[:, 0] = 3.5
+    true_w = rng.normal(0.0, 1.5, size=p)
+    y_tr = np.full(n, 7.25, dtype=float) if const_y else (4.0 + x_tr @ true_w + rng.normal(0.0, 0.4, size=n))
+
+    model = _elastic_net_fit(x_tr, y_tr, alpha=alpha, l1_ratio=l1_ratio, max_iter=5000, tol=1e-9)
+    mean, scale, coef, intercept = model
+
+    assert np.all(np.isfinite(mean))
+    assert np.all(np.isfinite(scale))
+    assert np.all(np.isfinite(coef))
+    assert np.isfinite(intercept)
+    assert coef.shape == (p,)
+    assert intercept == pytest.approx(float(np.mean(y_tr)), abs=1e-9)
+
+    if const_col:
+        assert coef[0] == 0.0
+    if const_y:
+        assert np.allclose(coef, 0.0, atol=1e-12)
+        assert np.allclose(_ridge_predict(model, x_tr), y_tr, atol=1e-9)
+
+    x_s, _, _ = _standardize(x_tr)
+    col_sq = np.sum(x_s * x_s, axis=0) / max(n, 1)
+    y_c = y_tr - intercept
+    if alpha > 0.0:
+        r = y_c - x_s @ coef
+        grad = -(x_s.T @ r) / n
+        l1 = alpha * l1_ratio
+        l2 = alpha * (1.0 - l1_ratio)
+        for j in range(p):
+            if col_sq[j] <= 1e-12:
+                continue
+            if abs(coef[j]) > 1e-8:
+                kkt_res = abs(grad[j] + l2 * coef[j] + l1 * np.sign(coef[j]))
+                assert kkt_res <= 1e-3 * max(1.0, abs(grad[j]))
+            else:
+                assert abs(grad[j]) <= l1 + 1e-3
+
+    if l1_ratio > 0.0 and np.any(col_sq > 1e-12):
+        alpha_max = float(np.max(np.abs((x_s.T @ y_c) / n)))
+        alpha_hi = (alpha_max + 1.0) / l1_ratio
+        _, _, coef_hi, _ = _elastic_net_fit(x_tr, y_tr, alpha=alpha_hi, l1_ratio=l1_ratio, max_iter=5000, tol=1e-9)
+        assert np.allclose(coef_hi, 0.0, atol=1e-12)
+
+
+@settings(max_examples=ex(25), deadline=None)
+@given(
+    seed=st.integers(min_value=0, max_value=10000),
+    train_end=st.integers(min_value=24, max_value=60),
+    step_h=st.integers(min_value=1, max_value=12),
+    spec_idx=st.integers(min_value=0, max_value=22),
+    all_zero=st.booleans(),
+    use_mask=st.booleans(),
+)
+def test_prop_hybrid_pool_precomp_parity_and_no_future_leakage(
+    seed: int,
+    train_end: int,
+    step_h: int,
+    spec_idx: int,
+    all_zero: bool,
+    use_mask: bool,
+) -> None:
+    rng = np.random.default_rng(seed)
+    n_tot = train_end + step_h
+    t = np.arange(n_tot, dtype=float)
+    s = np.zeros(n_tot, dtype=float) if all_zero else np.maximum(
+        0.0,
+        40.0 + 10.0 * np.sin(2.0 * np.pi * t / 52.0) + rng.normal(0.0, 4.0, size=n_tot),
+    )
+    exog = np.column_stack(
+        [
+            (rng.random(n_tot) > 0.85).astype(float),
+            (t % 13 == 0).astype(float),
+            rng.uniform(0.0, 0.25, size=n_tot),
+        ]
+    )
+    cands = _build_robust_candidates()
+    spec = cands[spec_idx % len(cands)]
+    mask_cols = (0, 2) if use_mask else ()
+
+    p_direct = _fit_forecast_candidate(
+        s,
+        train_end,
+        step_h,
+        spec,
+        exog=exog,
+        mask_future_exog_cols=mask_cols,
+        precomp=None,
+    )
+    assert p_direct.shape == (step_h,)
+    assert np.all(np.isfinite(p_direct))
+    assert np.all(p_direct >= 0.0)
+
+    if spec["winz"]:
+        precomp = _build_orig_precomp(s, train_end, step_h, exog, mask_cols)
+        p_precomp = _fit_forecast_candidate(
+            s,
+            train_end,
+            step_h,
+            spec,
+            exog=exog,
+            mask_future_exog_cols=mask_cols,
+            precomp=precomp,
+        )
+        assert np.allclose(p_direct, p_precomp, atol=1e-9, rtol=1e-9)
+
+    s_pert = s.copy()
+    s_pert[train_end:] += 1e6
+    ex_pert = exog.copy()
+    if mask_cols:
+        ex_pert[train_end:, list(mask_cols)] += 999.0
+    p_pert = _fit_forecast_candidate(
+        s_pert,
+        train_end,
+        step_h,
+        spec,
+        exog=ex_pert,
+        mask_future_exog_cols=mask_cols,
+        precomp=None,
+    )
+    assert np.allclose(p_direct, p_pert, atol=1e-9)
