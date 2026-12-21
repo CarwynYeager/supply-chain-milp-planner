@@ -1,5 +1,7 @@
 import copy
+import os
 import warnings
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from statistics import NormalDist
 
@@ -605,22 +607,23 @@ def forecast_cluster_demands(cluster_series: dict, train_weeks: int = 92, horizo
     return {"forecasts": forecasts, "actuals": actuals, "lower_bounds": lower_bounds, "upper_bounds": upper_bounds, "safety_stocks": safety_stocks, "selected_models": selected_models, "model_specs": model_specs, "cost_aware_shifts": cost_aware_shifts, "cost_aware_forecasts": cost_aware_forecasts, "metrics_df": pd.DataFrame(rows)}
 
 
-def _prepare_rh_subproblem(act_data: dict, t: int, net_inv: np.ndarray, arrivals_sched: np.ndarray, cluster_series: dict, cluster_exog: dict, fc: dict, train_weeks: int, strict_future_exog: bool, price_col_idx: dict[str, int | None] | None, rem_budget: float | None = None, add_cost_aware_shift: bool = False, exog_mask_col_idx: dict[str, tuple[int, ...]] | None = None) -> tuple[dict, list[list[float]]]:
+def _prepare_rh_subproblem(act_data: dict, t: int, net_inv: np.ndarray, arrivals_sched: np.ndarray, cluster_series: dict, cluster_exog: dict, fc: dict, train_weeks: int, strict_future_exog: bool, price_col_idx: dict[str, int | None] | None, rem_budget: float | None = None, add_cost_aware_shift: bool = False, exog_mask_col_idx: dict[str, tuple[int, ...]] | None = None, series_arrays: dict[str, np.ndarray] | None = None, exog_arrays: dict[str, np.ndarray | None] | None = None, mask_cols_map: dict[str, tuple[int, ...]] | None = None) -> tuple[dict, list[list[float]]]:
     T = int(act_data["horizon"])
     rem = T - t
-    sub = copy.deepcopy(act_data)
+    sub = dict(act_data)
     sub["horizon"] = rem
     if rem_budget is not None:
         sub["total_budget"] = rem_budget
-    for sup in sub["suppliers"]:
-        sup["weekly_capacity"] = sup["weekly_capacity"][t:T]
+    sub["suppliers"] = [{**sup, "weekly_capacity": sup["weekly_capacity"][t:T]} for sup in act_data["suppliers"]]
+    sub["skus"] = [dict(sku) for sku in act_data["skus"]]
     raw_preds: list[list[float]] = []
     for i, sku in enumerate(sub["skus"]):
         cid = sku["id"]
         spec = fc["model_specs"][cid]
-        exog = np.asarray(cluster_exog[cid], dtype=float) if cluster_exog and cid in cluster_exog else None
-        mask_cols = _resolve_future_exog_mask_cols(cid, strict_future_exog, exog_mask_col_idx=exog_mask_col_idx, price_col_idx=price_col_idx)
-        pred_rem = _fit_forecast_candidate(np.asarray(cluster_series[cid], dtype=float), train_weeks + t, rem, spec, exog=exog, mask_future_exog_cols=mask_cols)
+        exog = exog_arrays[cid] if exog_arrays is not None else (np.asarray(cluster_exog[cid], dtype=float) if cluster_exog and cid in cluster_exog else None)
+        mask_cols = mask_cols_map[cid] if mask_cols_map is not None else _resolve_future_exog_mask_cols(cid, strict_future_exog, exog_mask_col_idx=exog_mask_col_idx, price_col_idx=price_col_idx)
+        s_arr = series_arrays[cid] if series_arrays is not None else np.asarray(cluster_series[cid], dtype=float)
+        pred_rem = _fit_forecast_candidate(s_arr, train_weeks + t, rem, spec, exog=exog, mask_future_exog_cols=mask_cols)
         raw_preds.append(np.round(pred_rem, 2).tolist())
         shift = float(fc["cost_aware_shifts"].get(cid, 0.0)) if add_cost_aware_shift else 0.0
         sku["demand"] = np.round(pred_rem + shift, 2).tolist()
@@ -661,6 +664,9 @@ def solve_rolling_horizon_pto(act_data: dict, cluster_series: dict, cluster_exog
     cum_spend = 0.0
     tot_budget = act_data.get("total_budget")
     moq_mat = a_act["moq_mults"][:, None] * a_act["base_moqs"][None, :]
+    series_arrays = {sku["id"]: np.asarray(cluster_series[sku["id"]], dtype=float) for sku in act_data["skus"]}
+    exog_arrays = {sku["id"]: (np.asarray(cluster_exog[sku["id"]], dtype=float) if cluster_exog and sku["id"] in cluster_exog else None) for sku in act_data["skus"]}
+    mask_cols_map = {sku["id"]: _resolve_future_exog_mask_cols(sku["id"], strict_future_exog, exog_mask_col_idx=exog_mask_col_idx, price_col_idx=price_col_idx) for sku in act_data["skus"]}
     for t in range(T):
         if t + min_lead < T:
             rem_budget = None if tot_budget is None else float(tot_budget) - cum_spend
@@ -671,7 +677,7 @@ def solve_rolling_horizon_pto(act_data: dict, cluster_series: dict, cluster_exog
             if rem_budget is not None and rem_budget <= 1e-6:
                 sub_res = {"success": False}
             else:
-                sub, raw_preds = _prepare_rh_subproblem(act_data, t, net_inv, arrivals_sched, cluster_series, cluster_exog, fc, train_weeks, strict_future_exog, price_col_idx, rem_budget=rem_budget, add_cost_aware_shift=True, exog_mask_col_idx=exog_mask_col_idx)
+                sub, raw_preds = _prepare_rh_subproblem(act_data, t, net_inv, arrivals_sched, cluster_series, cluster_exog, fc, train_weeks, strict_future_exog, price_col_idx, rem_budget=rem_budget, add_cost_aware_shift=True, exog_mask_col_idx=exog_mask_col_idx, series_arrays=series_arrays, exog_arrays=exog_arrays, mask_cols_map=mask_cols_map)
                 w_nom = float(act_data["warehouse_capacity"])
                 init_vol_t = float(np.dot(a_act["vols"], np.maximum(0.0, net_inv)))
                 buf = min(max(float(warehouse_buffer_pct), 0.0), 0.50)
@@ -739,11 +745,14 @@ def solve_rolling_horizon_baseline(act_data: dict, cluster_series: dict, cluster
     tot_budget = act_data.get("total_budget")
     moq_mat = a_act["moq_mults"][:, None] * a_act["base_moqs"][None, :]
     solver_fn = solve_silver_meal_baseline if use_silver_meal else solve_heuristic_baseline
+    series_arrays = {sku["id"]: np.asarray(cluster_series[sku["id"]], dtype=float) for sku in act_data["skus"]}
+    exog_arrays = {sku["id"]: (np.asarray(cluster_exog[sku["id"]], dtype=float) if cluster_exog and sku["id"] in cluster_exog else None) for sku in act_data["skus"]}
+    mask_cols_map = {sku["id"]: _resolve_future_exog_mask_cols(sku["id"], strict_future_exog, exog_mask_col_idx=exog_mask_col_idx, price_col_idx=price_col_idx) for sku in act_data["skus"]}
     for t in range(T):
         if t + min_lead < T:
             rem_budget = None if tot_budget is None else float(tot_budget) - cum_spend
             if rem_budget is None or rem_budget > 1e-6:
-                sub, _ = _prepare_rh_subproblem(act_data, t, net_inv, arrivals_sched, cluster_series, cluster_exog, fc, train_weeks, strict_future_exog, price_col_idx, rem_budget=rem_budget, add_cost_aware_shift=False, exog_mask_col_idx=exog_mask_col_idx)
+                sub, _ = _prepare_rh_subproblem(act_data, t, net_inv, arrivals_sched, cluster_series, cluster_exog, fc, train_weeks, strict_future_exog, price_col_idx, rem_budget=rem_budget, add_cost_aware_shift=False, exog_mask_col_idx=exog_mask_col_idx, series_arrays=series_arrays, exog_arrays=exog_arrays, mask_cols_map=mask_cols_map)
                 sub_res = solver_fn(sub)
                 if sub_res.get("q") is not None:
                     q_t = sub_res["q"][:, :, 0]
@@ -956,6 +965,15 @@ def _check_scale_block(cluster_series: dict, base_data: dict, train_weeks: int, 
     return scale_warnings, None
 
 
+def _worker_pto_branch(args: tuple) -> tuple[str, dict]:
+    kind = args[0]
+    if kind == "milp":
+        _, name, data, gap, tl = args
+        return name, solve_milp(data, gap, tl)
+    _, name, act_data, cluster_series, cluster_exog, fc, train_weeks, rh_gap, eff_rh_tl, strict_future_exog, price_col_idx, exog_mask_col_idx = args
+    return name, solve_rolling_horizon_pto(act_data, cluster_series, cluster_exog, fc, train_weeks=train_weeks, mip_rel_gap=rh_gap, time_limit=eff_rh_tl, strict_future_exog=strict_future_exog, price_col_idx=price_col_idx, exog_mask_col_idx=exog_mask_col_idx)
+
+
 def run_predict_then_optimize(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_limit: float = 60.0, history_df: pd.DataFrame | None = None, base_data: dict | None = None, scale_to_base: bool = True, strict_future_exog: bool = True, block_on_scale_mismatch: bool = True, enforce_sku_lot_rules: bool = False, rh_time_limit: float | None = None) -> dict:
     history_df, base_data, horizon, total_weeks, p_lead, cost_ratios = _prepare_pto_inputs(history_df, base_data)
     train_weeks = total_weeks - horizon
@@ -972,14 +990,22 @@ def run_predict_then_optimize(service_level: float = 0.95, mip_rel_gap: float = 
         sf["demand"], sa["demand"], sf["safety_stock"] = fc["forecasts"][cid].tolist(), fc["actuals"][cid].tolist(), float(fc["safety_stocks"][cid])
         sa["safety_stock"] = sf["safety_stock"]
     base_act = evaluate_plan(act_data, solve_heuristic_baseline(fc_data)["q"])
-    pto_plan = solve_milp(fc_data, mip_rel_gap, time_limit)
-    oracle_act = solve_milp(act_data, mip_rel_gap, time_limit)
+    eff_rh_tl = float(rh_time_limit) if rh_time_limit is not None else min(float(time_limit), 4.0)
+    jobs = [
+        ("milp", "pto", fc_data, mip_rel_gap, time_limit),
+        ("milp", "oracle", act_data, mip_rel_gap, time_limit),
+        ("rh", "rh", act_data, seg["cluster_series"], seg.get("cluster_exog", {}), fc, train_weeks, max(mip_rel_gap, 0.015), eff_rh_tl, strict_future_exog, seg.get("exog_price_col_idx"), seg.get("exog_mask_col_idx")),
+    ]
+    try:
+        with ProcessPoolExecutor(max_workers=min(3, os.cpu_count() or 2)) as ex:
+            branch_res = dict(ex.map(_worker_pto_branch, jobs))
+    except (OSError, PermissionError, RuntimeError):
+        branch_res = dict(_worker_pto_branch(j) for j in jobs)
+    pto_plan, oracle_act, rh_act = branch_res["pto"], branch_res["oracle"], branch_res["rh"]
     if not pto_plan.get("success") or not oracle_act.get("success"):
         failed_data = fc_data if not pto_plan.get("success") else act_data
         return {"success": False, "message": pto_plan.get("message") or oracle_act.get("message") or "MILP solve failed", "failed_data": failed_data}
     pto_act = evaluate_plan(act_data, pto_plan["q"])
-    eff_rh_tl = float(rh_time_limit) if rh_time_limit is not None else min(float(time_limit), 15.0)
-    rh_act = solve_rolling_horizon_pto(act_data, seg["cluster_series"], seg.get("cluster_exog", {}), fc, train_weeks=train_weeks, mip_rel_gap=max(mip_rel_gap, 0.015), time_limit=eff_rh_tl, strict_future_exog=strict_future_exog, price_col_idx=seg.get("exog_price_col_idx"), exog_mask_col_idx=seg.get("exog_mask_col_idx"))
     rh_base_act = solve_rolling_horizon_baseline(act_data, seg["cluster_series"], seg.get("cluster_exog", {}), fc, train_weeks=train_weeks, use_silver_meal=False, strict_future_exog=strict_future_exog, price_col_idx=seg.get("exog_price_col_idx"), exog_mask_col_idx=seg.get("exog_mask_col_idx"))
     rh_sm_act = solve_rolling_horizon_baseline(act_data, seg["cluster_series"], seg.get("cluster_exog", {}), fc, train_weeks=train_weeks, use_silver_meal=True, strict_future_exog=strict_future_exog, price_col_idx=seg.get("exog_price_col_idx"), exog_mask_col_idx=seg.get("exog_mask_col_idx"))
     sku_breakdown_df = _build_sku_breakdown(act_data, fc, pto_act, rh_act)

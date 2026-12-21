@@ -1,7 +1,9 @@
 import copy
 import json
+import os
 import threading
 import time
+from concurrent.futures import ProcessPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
@@ -495,6 +497,11 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
     return out
 
 
+def _solve_diag_check(args: tuple[str, dict, float, float]) -> tuple[str, dict]:
+    kind, rel_data, mip_rel_gap, time_limit = args
+    return kind, solve_milp(rel_data, mip_rel_gap=mip_rel_gap, time_limit=time_limit, use_cache=False)
+
+
 def diagnose_infeasibility(data: dict, mip_rel_gap: float = 1e-2, time_limit: float = 5.0) -> list[str]:
     checks: list[tuple[str, dict]] = []
     for kind, key_name, off_val in (
@@ -521,7 +528,15 @@ def diagnose_infeasibility(data: dict, mip_rel_gap: float = 1e-2, time_limit: fl
         sup["weekly_capacity"] = [max(float(c), tot_req) * 10.0 for c in sup["weekly_capacity"]]
     checks.append(("supplier", r_sup))
 
-    results = [(kind, solve_milp(rel_data, mip_rel_gap=mip_rel_gap, time_limit=time_limit)) for kind, rel_data in checks]
+    tasks = [(kind, rel_data, mip_rel_gap, time_limit) for kind, rel_data in checks]
+    if len(tasks) >= 2:
+        try:
+            with ProcessPoolExecutor(max_workers=min(len(tasks), os.cpu_count() or 2, 4)) as ex:
+                results = list(ex.map(_solve_diag_check, tasks))
+        except (OSError, PermissionError, RuntimeError):
+            results = [_solve_diag_check(t) for t in tasks]
+    else:
+        results = [_solve_diag_check(t) for t in tasks]
 
     bottlenecks: list[str] = []
     for kind, rel_res in results:

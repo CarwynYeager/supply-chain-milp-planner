@@ -329,7 +329,7 @@ def main() -> None:
             w_hi = max(w_val + step, int(round(base_w_max * 4.0 / 3.0 / step) * step))
             w_max = float(st.slider(f"Warehouse Capacity W_max ({vol_u})", w_min, w_hi, w_val, step))
             safety_mult, fixed_cost_mult = st.slider("Safety Stock Multiplier", 0.5, 2.0, 1.0, 0.25), st.slider("Fixed Order Cost Multiplier", 0.5, 2.0, 1.0, 0.25)
-        mip_rel_gap = st.selectbox("MIP Relative Gap", options=[0.0001, 0.001], index=0, format_func=lambda g: f"{g:.4f} ({'Exact Benchmark' if g == 0.0001 else 'Fast What-If'})")
+        mip_rel_gap = st.selectbox("MIP Relative Gap", options=[0.0001, 0.001, 0.01], index=0, format_func=lambda g: f"{g:.4f} ({'Exact Benchmark' if g == 0.0001 else ('Balanced What-If' if g == 0.001 else 'Fast Interactive')})")
         st.caption("Scope: Preset & What-If multipliers apply to Tabs 1-2; Warehouse Capacity W_max and Operational Policy Controls apply across all 4 tabs.")
         data_key_suffix = hashlib.sha256(json_bytes).hexdigest()[:8] if json_bytes else "default"
         with st.expander("Operational Policy Controls (Optional)", expanded=False):
@@ -624,7 +624,7 @@ def main() -> None:
         with pto_col1:
             service_alpha = st.slider("Target Service Level (alpha)", 0.85, 0.99, 0.95, 0.01)
         with pto_col2:
-            tab4_gap = st.selectbox("Tab 4 MILP Gap", options=[0.005, 0.001, 0.0001], index=0, format_func=lambda g: f"{g:.4f} ({'Cached Fast' if g == 0.005 else 'Tighter'})")
+            tab4_gap = st.selectbox("Tab 4 MILP Gap", options=[0.005, 0.01, 0.001, 0.0001], index=0, format_func=lambda g: f"{g:.4f} ({'Cached Default' if g == 0.005 else ('Fast Uncached' if g == 0.01 else 'Tighter')})")
         with pto_col3:
             st.write("")
             if st.button("Run Predict-then-Optimize Pipeline", type="primary"):

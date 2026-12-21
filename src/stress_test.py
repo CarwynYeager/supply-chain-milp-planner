@@ -1,4 +1,6 @@
 import copy
+import os
+from concurrent.futures import ProcessPoolExecutor
 
 from src.baseline import solve_heuristic_baseline
 from src.model import load_sc_data, solve_milp
@@ -80,15 +82,26 @@ def run_fixed_cost_monotonicity(data: dict, scale_low: float = 0.5, scale_high: 
     return _mono_result(dict(zip(scales, results)), scales, scale_low, scale_high)
 
 
+def _worker_stress_task(args: tuple[str, dict, float]) -> dict:
+    kind, data, mip_rel_gap = args
+    if kind == "pair":
+        return _run_pair(data, mip_rel_gap)
+    return solve_milp(data, mip_rel_gap=mip_rel_gap)
+
+
 def run_stress_suite(data: dict, mip_rel_gap: float = 1e-3, primary_supplier: str | None = None) -> dict:
     primary, mults, scales = primary_supplier or data["suppliers"][0]["id"], [0.5, 1.0, 1.5, 2.0], [0.5, 1.0, 2.0]
-    tasks = [
-        lambda: run_disruption_scenario(data, primary, 0.5, 4, 3, mip_rel_gap),
-        lambda: run_demand_surge_scenario(data, 1.25, (8, 9, 10, 11), mip_rel_gap),
-        *[lambda m=m: solve_milp(mutate_scenario(data, safety_mult=m), mip_rel_gap=mip_rel_gap) for m in mults],
-        *[lambda s=s: solve_milp(mutate_scenario(data, fixed_cost_mult=s), mip_rel_gap=mip_rel_gap) for s in scales if s != 1.0],
+    specs = [
+        ("pair", mutate_scenario(data, disruption_factor=0.5, supplier_id=primary, start_week=4, num_weeks=3), mip_rel_gap),
+        ("pair", mutate_scenario(data, surge_factor=1.25, peak_weeks=(8, 9, 10, 11)), mip_rel_gap),
+        *[("milp", mutate_scenario(data, safety_mult=m), mip_rel_gap) for m in mults],
+        *[("milp", mutate_scenario(data, fixed_cost_mult=s), mip_rel_gap) for s in scales if s != 1.0],
     ]
-    res = [fn() for fn in tasks]
+    try:
+        with ProcessPoolExecutor(max_workers=min(len(specs), os.cpu_count() or 2, 4)) as ex:
+            res = list(ex.map(_worker_stress_task, specs))
+    except (OSError, PermissionError, RuntimeError):
+        res = [_worker_stress_task(sp) for sp in specs]
     dis, sur = res[0], res[1]
     tr_map = dict(zip(mults, res[2 : 2 + len(mults)]))
     extra_scales = [s for s in scales if s != 1.0]
