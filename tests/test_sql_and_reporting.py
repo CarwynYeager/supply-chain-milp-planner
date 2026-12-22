@@ -363,7 +363,12 @@ def test_app_has_total_budget_control_and_sql_view_has_fill_rate() -> None:
     at.run()
     assert len(at.exception) == 0
     cb_labels = [cb.label for cb in at.checkbox]
+    sb_labels = [sb.label for sb in at.selectbox]
+    sl_labels = [sl.label for sl in at.slider]
     assert "Enforce Total Horizon Spend Budget Cap" in cb_labels
+    assert "Case-Pack / Integer Solver Mode" in sb_labels
+    assert "Rolling-Horizon Cost-Aware Demand Shift" in cb_labels
+    assert "Rolling-Horizon Warehouse Capacity Buffer (%)" in sl_labels
 
 
 def test_sql_07_wape_and_bias_match_scaled_forecast_metrics(tmp_path: Path) -> None:

@@ -550,3 +550,50 @@ def test_relative_order_eps_and_tight_big_m_invariants() -> None:
     res_p = solve_milp(sc_prune, mip_rel_gap=1e-4, time_limit=10.0, use_cache=False)
     assert res_p["success"] is True
     assert float(res_p["q"][0, 0, 0]) == 0.0
+
+
+def test_solve_milp_invalid_pack_mode_fails() -> None:
+    sc = _tiny_sc_data()
+    res = solve_milp(sc, pack_mode="invalid_mode", use_cache=False)
+    assert res["success"] is False
+    assert "Invalid pack_mode" in res["message"]
+
+
+def test_solve_milp_relaxed_round_pack_feasible() -> None:
+    sc = load_sc_data()
+    for sku in sc["skus"]:
+        sku["pack_size"] = 12.0
+    res = solve_milp(sc, mip_rel_gap=0.015, time_limit=10.0, use_cache=False, pack_mode="relaxed_round")
+    assert res["success"] is True
+    assert res["optimal"] is False
+    assert res["pack_mode_used"] == "relaxed_round"
+    assert is_plan_feasible(res) is True
+    assert res["pack_ok"] is True
+    assert res["moq_ok"] is True
+
+
+def test_solve_milp_auto_pack_mode_small_hard_and_infeasible() -> None:
+    sc_small = _tiny_sc_data()
+    sc_small["skus"][0]["pack_size"] = 4.0
+    res_small = solve_milp(sc_small, mip_rel_gap=1e-4, time_limit=10.0, use_cache=False, pack_mode="auto")
+    assert res_small["success"] is True
+    assert res_small["optimal"] is True
+    assert res_small["pack_mode_used"] == "strict_milp"
+    assert res_small["pack_ok"] is True
+
+    sc_hard = load_sc_data()
+    for sku in sc_hard["skus"]:
+        sku["pack_size"] = 12.0
+    res_hard = solve_milp(sc_hard, mip_rel_gap=0.015, time_limit=0.1, use_cache=False, pack_mode="auto")
+    assert res_hard["success"] is True
+    assert is_plan_feasible(res_hard) is True
+    assert res_hard["pack_ok"] is True
+
+    sc_inf = _tiny_sc_data()
+    sc_inf["end_of_horizon_safety"] = True
+    sc_inf["warehouse_capacity"] = 5.0
+    sc_inf["skus"][0]["initial_inventory"] = 0.0
+    sc_inf["skus"][0]["safety_stock"] = 50.0
+    sc_inf["skus"][0]["pack_size"] = 12.0
+    res_inf = solve_milp(sc_inf, mip_rel_gap=1e-3, time_limit=5.0, use_cache=False, pack_mode="auto")
+    assert res_inf["success"] is False

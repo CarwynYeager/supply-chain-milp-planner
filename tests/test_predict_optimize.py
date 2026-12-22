@@ -958,3 +958,85 @@ def test_legacy_price_col_idx_only_fallback_emits_warning() -> None:
             strict_future_exog=True,
             price_col_idx={"SKU-01": seg["exog_price_col_idx"]["SKU-01"]},
         )
+
+
+def test_rolling_horizon_pto_configurable_shift_buffer_and_pack_mode() -> None:
+    from src.model import is_plan_feasible
+    from src.predict_optimize import solve_rolling_horizon_pto
+
+    sc = load_sc_data()
+    for sku in sc["skus"]:
+        sku["pack_size"] = 12.0
+    history = load_retail_history()
+    seg = segment_skus(history, train_weeks=92, base_data=sc, scale_to_base=True, strict_future_exog=True)
+    fc = forecast_cluster_demands(
+        seg["cluster_series"],
+        train_weeks=92,
+        horizon=12,
+        service_level=0.95,
+        cluster_exog=seg["cluster_exog"],
+        strict_future_exog=True,
+        price_col_idx=seg["exog_price_col_idx"],
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+    )
+    act_data = copy.deepcopy(sc)
+    for sa in act_data["skus"]:
+        cid = sa["id"]
+        sa["demand"] = fc["actuals"][cid].tolist()
+        sa["safety_stock"] = float(fc["safety_stocks"][cid])
+
+    res_noshift = solve_rolling_horizon_pto(
+        act_data,
+        seg["cluster_series"],
+        seg["cluster_exog"],
+        fc,
+        train_weeks=92,
+        mip_rel_gap=0.015,
+        time_limit=1.5,
+        strict_future_exog=True,
+        price_col_idx=seg["exog_price_col_idx"],
+        warehouse_buffer_pct=0.0,
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+        add_cost_aware_shift=False,
+        pack_mode="auto",
+    )
+    assert is_plan_feasible(res_noshift) is True
+    assert res_noshift["pack_ok"] is True
+    assert res_noshift["failed_weeks"] == []
+
+    res_rel = solve_rolling_horizon_pto(
+        act_data,
+        seg["cluster_series"],
+        seg["cluster_exog"],
+        fc,
+        train_weeks=92,
+        mip_rel_gap=0.015,
+        time_limit=1.5,
+        strict_future_exog=True,
+        price_col_idx=seg["exog_price_col_idx"],
+        warehouse_buffer_pct=0.05,
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+        add_cost_aware_shift=True,
+        pack_mode="relaxed_round",
+    )
+    assert is_plan_feasible(res_rel) is True
+    assert res_rel["pack_ok"] is True
+    assert res_rel["failed_weeks"] == []
+
+
+def test_run_predict_then_optimize_passes_pack_and_buffer_options() -> None:
+    from src.predict_optimize import run_predict_then_optimize
+
+    sc = load_sc_data()
+    history = load_retail_history()
+    res = run_predict_then_optimize(
+        history_df=history,
+        base_data=sc,
+        rh_time_limit=1.5,
+        warehouse_buffer_pct=0.0,
+        add_cost_aware_shift=False,
+        pack_mode="auto",
+    )
+    assert res["success"] is True
+    assert res["rolling_pto_feasible"] is True
+    assert res["rh_failed_weeks"] == []

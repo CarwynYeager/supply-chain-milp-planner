@@ -30,7 +30,7 @@ PRESETS = {"Base Case": (1.0, 1.0, 1800.0, 1.0, 1.0), "Supply Disruption (-50% S
 SCALED_DEMO_MSG = "Scaled Demo Mode active: cluster demand is scaled to the benchmark warehouse capacity. Quantities and benchmark costs are for demonstration only — upload a matching network JSON and disable scaling before exporting production POs."
 
 
-def _solve_pair(base_data: dict, sup1_cap: float, peak_surge: float, w_max: float, safety_mult: float, fixed_mult: float, mip_gap: float, joint_rep: bool = False, end_safety: bool = False, pack_size: float | None = 0.0, weekly_budget: float = 0.0, peak_receipt_cap: bool = False, integer_orders: bool = False, total_budget: float = 0.0, time_limit: float = 60.0) -> dict:
+def _solve_pair(base_data: dict, sup1_cap: float, peak_surge: float, w_max: float, safety_mult: float, fixed_mult: float, mip_gap: float, joint_rep: bool = False, end_safety: bool = False, pack_size: float | None = 0.0, weekly_budget: float = 0.0, peak_receipt_cap: bool = False, integer_orders: bool = False, total_budget: float = 0.0, time_limit: float = 60.0, pack_mode: str = "strict_milp") -> dict:
     ps_override = None if pack_size is None else (float(pack_size) if pack_size > 0 else 0.0)
     data = mutate_scenario(
         base_data,
@@ -48,7 +48,7 @@ def _solve_pair(base_data: dict, sup1_cap: float, peak_surge: float, w_max: floa
         enforce_peak_receipt_cap=bool(peak_receipt_cap),
         integer_orders=bool(integer_orders) if (integer_orders or "integer_orders" in base_data) else None,
     )
-    return {"data": data, "baseline": solve_heuristic_baseline(data), "silver_meal": solve_silver_meal_baseline(data), "milp": solve_milp(data, mip_rel_gap=mip_gap, time_limit=time_limit)}
+    return {"data": data, "baseline": solve_heuristic_baseline(data), "silver_meal": solve_silver_meal_baseline(data), "milp": solve_milp(data, mip_rel_gap=mip_gap, time_limit=time_limit, pack_mode=pack_mode)}
 
 
 def _file_sha256(path: Path) -> str:
@@ -157,10 +157,10 @@ def _load_csv_bytes_df(csv_bytes: bytes) -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner=False, max_entries=16, ttl=1800)
-def cached_solve_pair(preset: str, sup1_cap: float, peak_surge: float, w_max: float, safety_mult: float, fixed_mult: float, mip_gap: float, json_bytes: bytes = b"", joint_rep: bool = False, end_safety: bool = False, pack_size: float | None = 0.0, weekly_budget: float = 0.0, peak_receipt_cap: bool = False, integer_orders: bool = False, total_budget: float = 0.0) -> dict:
-    if not json_bytes and _no_policy(joint_rep, end_safety, pack_size, weekly_budget, peak_receipt_cap, integer_orders, total_budget) and _matches_preset(preset, sup1_cap, peak_surge, w_max, safety_mult, fixed_mult) and (key := f"{preset}|{mip_gap}") in (pairs := load_disk_cache().get("pairs", {})) and pairs[key]["milp"].get("success"):
+def cached_solve_pair(preset: str, sup1_cap: float, peak_surge: float, w_max: float, safety_mult: float, fixed_mult: float, mip_gap: float, json_bytes: bytes = b"", joint_rep: bool = False, end_safety: bool = False, pack_size: float | None = 0.0, weekly_budget: float = 0.0, peak_receipt_cap: bool = False, integer_orders: bool = False, total_budget: float = 0.0, pack_mode: str = "strict_milp") -> dict:
+    if not json_bytes and pack_mode == "strict_milp" and _no_policy(joint_rep, end_safety, pack_size, weekly_budget, peak_receipt_cap, integer_orders, total_budget) and _matches_preset(preset, sup1_cap, peak_surge, w_max, safety_mult, fixed_mult) and (key := f"{preset}|{mip_gap}") in (pairs := load_disk_cache().get("pairs", {})) and pairs[key]["milp"].get("success"):
         return pairs[key]
-    return _solve_pair(_base_from_bytes(json_bytes), sup1_cap, peak_surge, w_max, safety_mult, fixed_mult, mip_gap, joint_rep=joint_rep, end_safety=end_safety, pack_size=pack_size, weekly_budget=weekly_budget, peak_receipt_cap=peak_receipt_cap, integer_orders=integer_orders, total_budget=total_budget)
+    return _solve_pair(_base_from_bytes(json_bytes), sup1_cap, peak_surge, w_max, safety_mult, fixed_mult, mip_gap, joint_rep=joint_rep, end_safety=end_safety, pack_size=pack_size, weekly_budget=weekly_budget, peak_receipt_cap=peak_receipt_cap, integer_orders=integer_orders, total_budget=total_budget, pack_mode=pack_mode)
 
 
 @st.cache_data(show_spinner=False, max_entries=16, ttl=1800)
@@ -188,8 +188,8 @@ def _infer_clean_train_weeks(raw_df: pd.DataFrame, horizon: int) -> int | None:
 
 
 @st.cache_data(show_spinner=False, max_entries=16, ttl=1800)
-def cached_pto_pipeline(service_level: float, mip_rel_gap: float, scale_to_base: bool = True, strict_future_exog: bool = True, csv_bytes: bytes = b"", json_bytes: bytes = b"", joint_rep: bool = False, end_safety: bool = False, pack_size: float | None = 0.0, weekly_budget: float = 0.0, peak_receipt_cap: bool = False, integer_orders: bool = False, w_max: float | None = None, total_budget: float = 0.0, auto_clean_csv: bool = False, enforce_sku_lot_rules: bool = False) -> dict:
-    if not csv_bytes and not json_bytes and _is_default_w_max(w_max) and _no_policy(joint_rep, end_safety, pack_size, weekly_budget, peak_receipt_cap, integer_orders, total_budget) and scale_to_base and strict_future_exog and not enforce_sku_lot_rules and abs(service_level - 0.95) < 1e-9 and abs(mip_rel_gap - 0.005) < 1e-9 and (pto := load_disk_cache().get("pto_default")) is not None:
+def cached_pto_pipeline(service_level: float, mip_rel_gap: float, scale_to_base: bool = True, strict_future_exog: bool = True, csv_bytes: bytes = b"", json_bytes: bytes = b"", joint_rep: bool = False, end_safety: bool = False, pack_size: float | None = 0.0, weekly_budget: float = 0.0, peak_receipt_cap: bool = False, integer_orders: bool = False, w_max: float | None = None, total_budget: float = 0.0, auto_clean_csv: bool = False, enforce_sku_lot_rules: bool = False, warehouse_buffer_pct: float = 0.15, add_cost_aware_shift: bool = True, pack_mode: str = "auto") -> dict:
+    if not csv_bytes and not json_bytes and _is_default_w_max(w_max) and _no_policy(joint_rep, end_safety, pack_size, weekly_budget, peak_receipt_cap, integer_orders, total_budget) and scale_to_base and strict_future_exog and not enforce_sku_lot_rules and abs(service_level - 0.95) < 1e-9 and abs(mip_rel_gap - 0.005) < 1e-9 and abs(warehouse_buffer_pct - 0.15) < 1e-9 and add_cost_aware_shift and pack_mode == "auto" and (pto := load_disk_cache().get("pto_default")) is not None:
         return pto
     base_d = _apply_policy(_base_from_bytes(json_bytes), joint_rep, end_safety, pack_size, weekly_budget, peak_receipt_cap, integer_orders=integer_orders, w_max=w_max, total_budget=total_budget)
     if csv_bytes:
@@ -197,16 +197,16 @@ def cached_pto_pipeline(service_level: float, mip_rel_gap: float, scale_to_base:
         hist_df = clean_retail_history_df(raw_df, train_weeks=_infer_clean_train_weeks(raw_df, int(base_d["horizon"])))[0] if auto_clean_csv else raw_df
     else:
         hist_df = None
-    return run_predict_then_optimize(service_level=service_level, mip_rel_gap=mip_rel_gap, history_df=hist_df, base_data=base_d, scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, enforce_sku_lot_rules=enforce_sku_lot_rules)
+    return run_predict_then_optimize(service_level=service_level, mip_rel_gap=mip_rel_gap, history_df=hist_df, base_data=base_d, scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, enforce_sku_lot_rules=enforce_sku_lot_rules, warehouse_buffer_pct=warehouse_buffer_pct, add_cost_aware_shift=add_cost_aware_shift, pack_mode=pack_mode)
 
 
 @st.cache_data(show_spinner=False, max_entries=16, ttl=1800)
-def cached_live_plan(service_level: float, mip_rel_gap: float, scale_to_base: bool = True, strict_future_exog: bool = True, csv_bytes: bytes = b"", json_bytes: bytes = b"", joint_rep: bool = False, end_safety: bool = False, pack_size: float | None = 0.0, weekly_budget: float = 0.0, peak_receipt_cap: bool = False, integer_orders: bool = False, w_max: float | None = None, total_budget: float = 0.0, auto_clean_csv: bool = False, warehouse_buffer_pct: float = 0.0, enforce_sku_lot_rules: bool = False) -> dict:
-    if not csv_bytes and not json_bytes and _is_default_w_max(w_max) and _no_policy(joint_rep, end_safety, pack_size, weekly_budget, peak_receipt_cap, integer_orders, total_budget) and scale_to_base and strict_future_exog and not enforce_sku_lot_rules and abs(service_level - 0.95) < 1e-9 and abs(mip_rel_gap - 0.005) < 1e-9 and abs(warehouse_buffer_pct) < 1e-9 and (live := load_disk_cache().get("live_default")) is not None:
+def cached_live_plan(service_level: float, mip_rel_gap: float, scale_to_base: bool = True, strict_future_exog: bool = True, csv_bytes: bytes = b"", json_bytes: bytes = b"", joint_rep: bool = False, end_safety: bool = False, pack_size: float | None = 0.0, weekly_budget: float = 0.0, peak_receipt_cap: bool = False, integer_orders: bool = False, w_max: float | None = None, total_budget: float = 0.0, auto_clean_csv: bool = False, warehouse_buffer_pct: float = 0.0, enforce_sku_lot_rules: bool = False, pack_mode: str = "strict_milp") -> dict:
+    if not csv_bytes and not json_bytes and _is_default_w_max(w_max) and _no_policy(joint_rep, end_safety, pack_size, weekly_budget, peak_receipt_cap, integer_orders, total_budget) and scale_to_base and strict_future_exog and not enforce_sku_lot_rules and abs(service_level - 0.95) < 1e-9 and abs(mip_rel_gap - 0.005) < 1e-9 and abs(warehouse_buffer_pct) < 1e-9 and pack_mode == "strict_milp" and (live := load_disk_cache().get("live_default")) is not None:
         return live
     base_d = _apply_policy(_base_from_bytes(json_bytes), joint_rep, end_safety, pack_size, weekly_budget, peak_receipt_cap, integer_orders=integer_orders, w_max=w_max, total_budget=total_budget)
     hist_df = (clean_retail_history_df(_load_csv_bytes_df(csv_bytes))[0] if auto_clean_csv else _load_csv_bytes_df(csv_bytes)) if csv_bytes else None
-    return run_live_plan(service_level=service_level, mip_rel_gap=mip_rel_gap, history_df=hist_df, base_data=base_d, scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, warehouse_buffer_pct=warehouse_buffer_pct, enforce_sku_lot_rules=enforce_sku_lot_rules)
+    return run_live_plan(service_level=service_level, mip_rel_gap=mip_rel_gap, history_df=hist_df, base_data=base_d, scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, warehouse_buffer_pct=warehouse_buffer_pct, enforce_sku_lot_rules=enforce_sku_lot_rules, pack_mode=pack_mode)
 
 
 def _chart(fig: go.Figure, title: str, y_title: str, x_title: str | None = None, r_margin: int = 20, y_tozero: bool = False) -> None:
@@ -350,6 +350,16 @@ def main() -> None:
                 st.caption("Case-Pack: Using Per-SKU JSON Pack Size.")
             else:
                 pack_size_val = 0.0
+            pack_mode_labels = {
+                "default": "Default (Strict Tabs 1-2/Live, Auto Tab 4 RH)",
+                "auto": "Auto (Strict -> Relax & Round on Timeout)",
+                "strict_milp": "Strict MILP (Exact Integer/Pack)",
+                "relaxed_round": "Relax & Round (Fast Continuous + Pack Rounding)",
+            }
+            pack_mode_choice = st.selectbox("Case-Pack / Integer Solver Mode", options=["default", "auto", "strict_milp", "relaxed_round"], index=0, format_func=lambda m: pack_mode_labels[m], key=f"pol_pack_mode_{data_key_suffix}")
+            pair_pack_mode = "strict_milp" if pack_mode_choice == "default" else pack_mode_choice
+            pto_pack_mode = "auto" if pack_mode_choice == "default" else pack_mode_choice
+            live_pack_mode = "strict_milp" if pack_mode_choice == "default" else pack_mode_choice
             weekly_budget_val = _budget_input("Enforce Weekly Spend Budget Cap", f"Weekly Budget Cap ({curr})", "pol_wb", active_base_data.get("weekly_budget"), 15000.0, 1000.0, 500000.0, 1000.0, data_key_suffix)
             total_budget_val = _budget_input("Enforce Total Horizon Spend Budget Cap", f"Total Budget Cap ({curr})", "pol_tb", active_base_data.get("total_budget"), 100000.0, 5000.0, 2000000.0, 5000.0, data_key_suffix)
 
@@ -357,7 +367,7 @@ def main() -> None:
 
     pol_kw = dict(joint_rep=use_joint_rep, end_safety=use_end_safety, pack_size=pack_size_val, weekly_budget=weekly_budget_val, peak_receipt_cap=use_peak_receipt_cap, integer_orders=use_integer_orders, total_budget=total_budget_val)
     with st.spinner("Solving MILP and Heuristic Baseline..."):
-        result = cached_solve_pair(preset, sup1_cap_factor, peak_surge_factor, w_max, safety_mult, fixed_cost_mult, mip_rel_gap, json_bytes, **pol_kw)
+        result = cached_solve_pair(preset, sup1_cap_factor, peak_surge_factor, w_max, safety_mult, fixed_cost_mult, mip_rel_gap, json_bytes, pack_mode=pair_pack_mode, **pol_kw)
     data, base, opt = result["data"], result["baseline"], result["milp"]
     milp_ok = bool(opt.get("success"))
     if not milp_ok:
@@ -368,6 +378,8 @@ def main() -> None:
         if not opt.get("optimal", True):
             gap_str = f" (achieved gap: {opt['achieved_gap'] * 100:.2f}%)" if opt.get("achieved_gap") is not None else ""
             st.info(f"Showing best feasible MILP solution found within time limit{gap_str} ({opt.get('message', '')}).")
+        if opt.get("pack_mode_used") == "relaxed_round":
+            st.caption("Pack/integer mode: solved via Relax & Round fallback for timely case-pack compliance.")
 
         savings = base["total_cost"] - opt["total_cost"]
         savings_pct = (savings / base["total_cost"]) * 100.0 if base["total_cost"] > 0 else 0.0
@@ -630,8 +642,13 @@ def main() -> None:
             if st.button("Run Predict-then-Optimize Pipeline", type="primary"):
                 st.session_state["pto_ready"] = True
         live_wh_buf_pct = 0
+        rh_cost_aware_shift, rh_wh_buf_pct = True, 15
         if planning_mode == "Live Future Forecast & Plan":
             live_wh_buf_pct = st.slider("Live Warehouse Capacity Buffer (%)", min_value=0, max_value=20, value=0, step=5, help="Reserves warehouse capacity headroom in Live Mode to absorb +/-20% demand forecast error.")
+        else:
+            with st.expander("Rolling-Horizon Tuning (Optional)", expanded=False):
+                rh_cost_aware_shift = st.checkbox("Rolling-Horizon Cost-Aware Demand Shift", value=True, help="Applies newsvendor quantile demand shift before weekly re-optimization (preserves >95% Fill Rate; disable to prioritize lower cost and tighter warehouse headroom).")
+                rh_wh_buf_pct = st.slider("Rolling-Horizon Warehouse Capacity Buffer (%)", min_value=0, max_value=20, value=15, step=5, help="Reserves warehouse capacity headroom during weekly rolling-horizon re-optimization (default 15%).")
         st.caption("Rolling-Horizon subproblems enforce a minimum 1.5% MIP gap and 4s/week time cap for interactive responsiveness; Backtest assumes scheduled promo/holiday calendar flags are known in advance (strict_future_exog masks future price changes).")
         custom_scale_warn = get_custom_csv_scale_warning(uploaded_csv is not None and csv_valid, bool(json_bytes), scale_to_base, float(live_wh_buf_pct) / 100.0)
         if custom_scale_warn:
@@ -639,7 +656,7 @@ def main() -> None:
         if st.session_state.get("pto_ready", False) and csv_valid:
             if planning_mode == "Backtest Evaluation (Holdout)":
                 with st.spinner("Running 3-layer ML + MILP backtest pipeline..."):
-                    pto_res = cached_pto_pipeline(service_level=float(service_alpha), mip_rel_gap=float(tab4_gap), scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, csv_bytes=csv_bytes, json_bytes=json_bytes, w_max=w_max, auto_clean_csv=auto_clean_csv, enforce_sku_lot_rules=enforce_sku_lot_rules, **pol_kw)
+                    pto_res = cached_pto_pipeline(service_level=float(service_alpha), mip_rel_gap=float(tab4_gap), scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, csv_bytes=csv_bytes, json_bytes=json_bytes, w_max=w_max, auto_clean_csv=auto_clean_csv, enforce_sku_lot_rules=enforce_sku_lot_rules, warehouse_buffer_pct=float(rh_wh_buf_pct) / 100.0, add_cost_aware_shift=rh_cost_aware_shift, pack_mode=pto_pack_mode, **pol_kw)
                 if not pto_res.get("success", True):
                     _render_solver_error("Predict-then-Optimize solver error", pto_res)
                 else:
@@ -713,7 +730,7 @@ def main() -> None:
                     _render_tab4_tech_details(seg, fc, c_sym, f"**SKU Segmentation (PCA 2D Explained Variance: {seg['pca_explained_variance'] * 100:.2f}%)**", "sku_cluster_assignments.csv", "cluster_forecast_metrics.csv", "Export SKU Cluster Assignments (CSV)", "Export Forecast Metrics (CSV)", "**Per-SKU Forecast Bias & Realized Penalty Breakdown**", pto_res.get("sku_breakdown_df"))
             else:
                 with st.spinner("Running Live Future Forecast & Procurement Plan..."):
-                    live_res = cached_live_plan(service_level=float(service_alpha), mip_rel_gap=float(tab4_gap), scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, csv_bytes=csv_bytes, json_bytes=json_bytes, w_max=w_max, auto_clean_csv=auto_clean_csv, warehouse_buffer_pct=float(live_wh_buf_pct) / 100.0, enforce_sku_lot_rules=enforce_sku_lot_rules, **pol_kw)
+                    live_res = cached_live_plan(service_level=float(service_alpha), mip_rel_gap=float(tab4_gap), scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, csv_bytes=csv_bytes, json_bytes=json_bytes, w_max=w_max, auto_clean_csv=auto_clean_csv, warehouse_buffer_pct=float(live_wh_buf_pct) / 100.0, enforce_sku_lot_rules=enforce_sku_lot_rules, pack_mode=live_pack_mode, **pol_kw)
                 if not live_res.get("success", True):
                     _render_solver_error("Live Planning solver error", live_res)
                 else:

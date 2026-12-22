@@ -180,12 +180,12 @@ Executed via `python -m src.stress_test` (`mip_rel_gap = 1e-3`):
 
 ## Interactive Streamlit Dashboard (`app.py`)
 
-The Streamlit + Plotly application provides interactive decision support across four tabs, backed by a sidebar with custom JSON upload (dynamic `currency_unit` / `volume_unit`), scenario presets/sliders, `MIP Relative Gap`, and **`Operational Policy Controls (Optional)`** (Joint Replenishment, End-of-Horizon Safety Stock, Mid-Week Receipt Cap, Enforce Integer Order Quantities, Case-Pack Lot Multiple, Weekly & Total Spend Budget Caps — all OFF by default, propagated across Tabs 1–4):
+The Streamlit + Plotly application provides interactive decision support across four tabs, backed by a sidebar with custom JSON upload (dynamic `currency_unit` / `volume_unit`), scenario presets/sliders, `MIP Relative Gap`, and **`Operational Policy Controls (Optional)`** (Joint Replenishment, End-of-Horizon Safety Stock, Mid-Week Receipt Cap, Enforce Integer Order Quantities, Case-Pack Lot Multiple, **`Case-Pack / Integer Solver Mode`** (`strict_milp` / `relaxed_round` / `auto`), Weekly & Total Spend Budget Caps — all optional policies OFF by default, propagated across Tabs 1–4):
 
 1. **MILP vs. Baseline:** Main KPI card dynamically displays solver status (`Optimal MILP Total Cost` vs. `Feasible MILP Cost (Time Limit, gap X.XX%)` via `format_milp_cost_label`) and surfaces an automatic banner alert (`get_low_fill_rate_warning`) whenever `On-Time Fill Rate < 80%` (recommending `Enforce Ending Inventory >= Safety Stock` or higher `backorder_penalty`), alongside cost breakdown bar chart, supplier order allocation chart, side-by-side financial table comparing **Order-up-to Baseline**, **Silver-Meal Baseline**, and **Optimal MILP**, and Supply Chain & Cash Conversion KPIs (*Avg. Working Capital Tied Up*, *Avg. In-Transit Capital*, *Avg. WOS (Shipped COGS)*, *Annualized Inventory Turnover*, *Days Inventory Outstanding (DIO)*, *Days Payable Outstanding (DPO)*, *Cash Conversion Cycle Proxy (DIO - DPO)*, *Value-Weighted On-Time Fill Rate (FIFO)*, *Cumulative Shipped Fill Rate*).
 2. **Inventory, Orders & Warehouse:** Weekly warehouse utilization vs. `W_max` threshold line, mid-week receiving peak & end-of-horizon drawdown alerts, high-utilization alert table (`>= 75%` / `>= 90%`), SKU ending-inventory trajectories, **SKU-Level Service & Stockout Summary**, **Supplier Capacity Utilization & Payment-Terms Lagged Cash Outflow Schedule**, full ERP-ready procurement order schedule (`SKU Name`, `Lead Time`, `MOQ`, `Case-Pack`, `PO Status`, `PO Ref ID`, `Order Date`, `Expected Arrival Date`, `UoM`), CSV exports, and one-click **Export Procurement Plan (`.xlsx`)** (3 formula-driven sheets: *Executive KPIs*, *PO Schedule*, *Weekly Inventory & Capacity*).
 3. **Stress-Test & Trade-Off:** One-click execution of the full Phase 4 resilience & sensitivity suite (at `0.1%` MIP gap matching README benchmarks) with an interactive dual-axis *Service Level vs. Total Cost* curve.
-4. **Predict-then-Optimize (ML + MILP):** End-to-end 3-layer retail planning workflow (`60` SKUs $\times$ `104` weeks) supporting both **Backtest Evaluation (Holdout)** and **Live Future Forecast & Plan** modes (featuring **`Live Warehouse Capacity Buffer (%)`** `0–20%`, a Rolling-Horizon commitment guide, low fill-rate alerts `< 80%` in Live Mode, and a dedicated **`Frozen Week N Actionable POs (Commit Now)`** table), strict CSV schema validation (normalizing `week` / `week_start_date` before inferring `train_weeks`, locking train boundaries to the continuous calendar window `[min_w, min_w + train_weeks)` to prevent holdout leakage across calendar gaps, plus optional **Auto-clean dirty CSV** toggle for negative returns/missing prices), automatic **Data Quality Notice**, **`scale_warnings`**, and **custom CSV `scale_to_base=True` without matching JSON** alerts (including `rh_failed_weeks` / `rh_fallback_weeks` guidance), **Strict Future Exog** enabled by default (masks future price look-ahead both in holdout and per-fold CV validation windows), Rolling-Horizon subproblem bounds (`>= 1.5%` gap, `<= 4s/week`, `warehouse_buffer_pct=0.15` with automatic relaxation to nominal `W_max` and conservative heuristic fallback at `0.90 * W_max` without cost-aware shifts if MILP fails), Forecast vs. Actual chart, 6-way realized cost comparison (including **Rolling-Horizon Order-up-to** and **Rolling-Horizon Silver-Meal** baselines), disaggregated **SKU-Level PO Schedule** with **MOQ / Pack Advisory** and **`Margin Warning`** (`"Negative Margin (Cost > Price)"` summary alerts in both Backtest and Live Mode), CSV + **`.xlsx`** exports, and a collapsed **`Technical Details (Advanced)`** expander for model diagnostics.
+4. **Predict-then-Optimize (ML + MILP):** End-to-end 3-layer retail planning workflow (`60` SKUs $\times$ `104` weeks) supporting both **Backtest Evaluation (Holdout)** and **Live Future Forecast & Plan** modes (featuring **`Live Warehouse Capacity Buffer (%)`** `0–20%`, **`Rolling-Horizon Tuning (Optional)`** for `Rolling-Horizon Cost-Aware Demand Shift` and `Rolling-Horizon Warehouse Capacity Buffer (%)`, a Rolling-Horizon commitment guide, low fill-rate alerts `< 80%` in Live Mode, and a dedicated **`Frozen Week N Actionable POs (Commit Now)`** table), strict CSV schema validation (normalizing `week` / `week_start_date` before inferring `train_weeks`, locking train boundaries to the continuous calendar window `[min_w, min_w + train_weeks)` to prevent holdout leakage across calendar gaps, plus optional **Auto-clean dirty CSV** toggle for negative returns/missing prices), automatic **Data Quality Notice**, **`scale_warnings`**, and **custom CSV `scale_to_base=True` without matching JSON** alerts (including `rh_failed_weeks` / `rh_fallback_weeks` guidance), **Strict Future Exog** enabled by default (masks future price look-ahead both in holdout and per-fold CV validation windows), Rolling-Horizon subproblem bounds (`>= 1.5%` gap, `<= 4s/week`, `pack_mode="auto"` default with `warehouse_buffer_pct=0.15` and automatic relaxation to nominal `W_max` and conservative heuristic fallback at `0.90 * W_max` without cost-aware shifts if MILP fails), Forecast vs. Actual chart, 6-way realized cost comparison (including **Rolling-Horizon Order-up-to** and **Rolling-Horizon Silver-Meal** baselines), disaggregated **SKU-Level PO Schedule** with **MOQ / Pack Advisory** and **`Margin Warning`** (`"Negative Margin (Cost > Price)"` summary alerts in both Backtest and Live Mode), CSV + **`.xlsx`** exports, and a collapsed **`Technical Details (Advanced)`** expander for model diagnostics.
 
 ---
 
@@ -217,6 +217,26 @@ Executed via `python -m src.predict_optimize` (`service_level = 0.95`, `strict_f
 | **Perfect Foresight Oracle** (Actual $\to$ MILP) | `$100,101.55` | `15` | `99.75%` | `1,615.6 m³` | `Yes` |
 
 *(Run `2026-12-21`, `service_level=0.95`, `strict_future_exog=True`, `scale_to_base=True`, `mip_rel_gap=5e-3`, `warehouse_buffer_pct=0.15`: Rolling-Horizon Cost-Aware PTO resolves Open-Loop warehouse overflow with `0` failed/fallback weeks, saving `$25,076.36` (`-18.17%`) vs. Open-Loop Baseline, `$29,434.08` (`-20.68%`) vs. RH Order-up-to, and `$29,364.22` (`-20.64%`) vs. RH Silver-Meal, while keeping RH VPI Regret at `+$12,815.96` / `+12.80%` vs. Oracle.)*
+
+### Unscaled Retail Scale & Rolling-Horizon A/B Benchmark
+
+Measured on `data/online_retail_II_sku_weekly_train92.csv` (`scale_to_base=False`, unscaled retail demand against enterprise-matched network parameters):
+
+- **Case-Pack Scaling (`pack_size=12`, `time_limit=10s`, `1x / 10x / 100x`):** `strict_milp` hits the `10s` time limit without a primal solution across all 3 scales, whereas `relaxed_round` and `auto` produce feasible, pack-compliant (`pack_ok=True`) plans at all 3 scales (`1x`: `7.31s` / `10.02s`, saving `+25.44%` vs. Order-up-to and `+11.68%` vs. Silver-Meal at `99.97%` Fill Rate; `10x` and `100x` finish in `10.4s–12.7s` with wider monolithic gaps, reinforcing Tab 4's cluster aggregation).
+- **18-Scenario Rolling-Horizon A/B Grid (`time_limit=2.5s/wk`, `scale_to_base=False`):**
+
+| Configuration | Wins vs. OUT | Wins vs. SM | Mean Sav. vs. OUT | Mean Sav. vs. SM | Mean Fill Rate | WH Feasible | Failed Weeks | Mean Time / Wk |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`C0` (Old: `strict_milp`, `shift=On`, `buf=15%`)** | `4 / 18` | `6 / 18` | `-11.59%` | `-9.81%` | `96.83%` | `14 / 18` | `6` | `2.807s` |
+| **`C1` (Default: `auto`, `shift=On`, `buf=15%`)** | **`18 / 18`** | **`18 / 18`** | **`+17.52%`** | **`+20.13%`** | **`97.07%`** | `10 / 18` | **`0`** | `1.881s` |
+| **`C2` (`auto`, `shift=Off`, `buf=5%`)** | `18 / 18` | `16 / 18` | `+20.64%` | `+22.82%` | `92.04%` | `12 / 18` | `0` | `1.883s` |
+| **`C3` (`auto`, `shift=Off`, `buf=0%`)** | `18 / 18` | `18 / 18` | `+21.21%` | `+23.37%` | `92.39%` | `13 / 18` | `0` | `1.866s` |
+| **`C4` (`relaxed_round`, `shift=Off`, `buf=0%`)** | `18 / 18` | `17 / 18` | `+22.09%` | `+24.26%` | `92.21%` | `12 / 18` | `0` | `0.759s` |
+
+### Validation Scope & Production Limitations
+
+- **Step A (ERP Inventory Ledger & Historical PO Reconciliation):** Unverified due to lack of internal enterprise ERP inventory and purchase order history.
+- **Step D (Shadow-Mode Field Trial with Live Buyers):** Unverified due to lack of live buyer shadow-mode deployment.
 
 ---
 
@@ -298,7 +318,7 @@ python -m streamlit run app.py
 # 5. Build SQLite Star Schema & Power BI CSVs (4 Dim, 4 Fact tables)
 python -m src.star_schema
 
-# 6. Run Automated Verification Suite (137 pytest cases: 91 unit/integration + 46 Hypothesis property-based invariants)
+# 6. Run Automated Verification Suite (155 pytest cases: unit, integration & Hypothesis property-based invariants)
 python -m pytest tests -v
 # Fast local Hypothesis property-test run (dev profile):
 python -m pytest --hypothesis-profile=dev tests/test_properties.py tests/test_property_invariants.py -q

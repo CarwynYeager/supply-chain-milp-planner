@@ -708,7 +708,7 @@ def _commit_rh_week(q_t: np.ndarray, t: int, a_act: dict, moq_mat: np.ndarray, a
     return purchase_t + fixed_t
 
 
-def solve_rolling_horizon_pto(act_data: dict, cluster_series: dict, cluster_exog: dict, fc: dict, train_weeks: int, mip_rel_gap: float = 0.015, time_limit: float = 10.0, strict_future_exog: bool = True, price_col_idx: dict[str, int | None] | None = None, warehouse_buffer_pct: float = 0.15, exog_mask_col_idx: dict[str, tuple[int, ...]] | None = None) -> dict:
+def solve_rolling_horizon_pto(act_data: dict, cluster_series: dict, cluster_exog: dict, fc: dict, train_weeks: int, mip_rel_gap: float = 0.015, time_limit: float = 10.0, strict_future_exog: bool = True, price_col_idx: dict[str, int | None] | None = None, warehouse_buffer_pct: float = 0.15, exog_mask_col_idx: dict[str, tuple[int, ...]] | None = None, add_cost_aware_shift: bool = True, pack_mode: str = "auto") -> dict:
     a_act = extract_arrays(act_data)
     S, N, T = a_act["S"], a_act["N"], a_act["T"]
     min_lead = min(a_act["leads"])
@@ -736,22 +736,22 @@ def solve_rolling_horizon_pto(act_data: dict, cluster_series: dict, cluster_exog
             if rem_budget is not None and rem_budget <= 1e-6:
                 sub_res = {"success": False}
             else:
-                sub, raw_preds = _prepare_rh_subproblem(act_data, t, net_inv, arrivals_sched, cluster_series, cluster_exog, fc, train_weeks, strict_future_exog, price_col_idx, rem_budget=rem_budget, add_cost_aware_shift=True, exog_mask_col_idx=exog_mask_col_idx, series_arrays=series_arrays, exog_arrays=exog_arrays, mask_cols_map=mask_cols_map)
+                sub, raw_preds = _prepare_rh_subproblem(act_data, t, net_inv, arrivals_sched, cluster_series, cluster_exog, fc, train_weeks, strict_future_exog, price_col_idx, rem_budget=rem_budget, add_cost_aware_shift=add_cost_aware_shift, exog_mask_col_idx=exog_mask_col_idx, series_arrays=series_arrays, exog_arrays=exog_arrays, mask_cols_map=mask_cols_map)
                 w_nom = float(act_data["warehouse_capacity"])
                 init_vol_t = float(np.dot(a_act["vols"], np.maximum(0.0, net_inv)))
                 buf = min(max(float(warehouse_buffer_pct), 0.0), 0.50)
                 if buf > 0.0 and init_vol_t <= w_nom + 1e-6:
                     target_wh = w_nom * (1.0 - buf)
                     sub["warehouse_capacity"] = max(target_wh, min(w_nom, init_vol_t + 1e-3))
-                sub_res = solve_milp(sub, max(mip_rel_gap, 0.015), float(time_limit), use_cache=False)
+                sub_res = solve_milp(sub, max(mip_rel_gap, 0.015), float(time_limit), use_cache=False, pack_mode=pack_mode)
                 wk_solve_time += float(sub_res.get("solve_time_sec") or 0.0)
                 if not sub_res.get("success") and float(sub["warehouse_capacity"]) < w_nom - 1e-6:
                     sub["warehouse_capacity"] = w_nom
-                    sub_res = solve_milp(sub, max(mip_rel_gap, 0.015), float(time_limit), use_cache=False)
+                    sub_res = solve_milp(sub, max(mip_rel_gap, 0.015), float(time_limit), use_cache=False, pack_mode=pack_mode)
                     wk_solve_time += float(sub_res.get("solve_time_sec") or 0.0)
                 if not sub_res.get("success"):
                     sub["warehouse_capacity"] = w_nom
-                    sub_res = solve_milp(sub, max(mip_rel_gap, 0.015), float(time_limit), use_cache=False, allow_warehouse_slack=True)
+                    sub_res = solve_milp(sub, max(mip_rel_gap, 0.015), float(time_limit), use_cache=False, allow_warehouse_slack=True, pack_mode=pack_mode)
                     wk_solve_time += float(sub_res.get("solve_time_sec") or 0.0)
                     if sub_res.get("success"):
                         soft_slack_weeks.append(t + 1)
@@ -1027,13 +1027,13 @@ def _check_scale_block(cluster_series: dict, base_data: dict, train_weeks: int, 
 def _worker_pto_branch(args: tuple) -> tuple[str, dict]:
     kind = args[0]
     if kind == "milp":
-        _, name, data, gap, tl = args
-        return name, solve_milp(data, gap, tl)
-    _, name, act_data, cluster_series, cluster_exog, fc, train_weeks, rh_gap, eff_rh_tl, strict_future_exog, price_col_idx, exog_mask_col_idx = args
-    return name, solve_rolling_horizon_pto(act_data, cluster_series, cluster_exog, fc, train_weeks=train_weeks, mip_rel_gap=rh_gap, time_limit=eff_rh_tl, strict_future_exog=strict_future_exog, price_col_idx=price_col_idx, exog_mask_col_idx=exog_mask_col_idx)
+        _, name, data, gap, tl, pack_mode = args
+        return name, solve_milp(data, gap, tl, pack_mode=pack_mode)
+    _, name, act_data, cluster_series, cluster_exog, fc, train_weeks, rh_gap, eff_rh_tl, strict_future_exog, price_col_idx, exog_mask_col_idx, warehouse_buffer_pct, add_cost_aware_shift, pack_mode = args
+    return name, solve_rolling_horizon_pto(act_data, cluster_series, cluster_exog, fc, train_weeks=train_weeks, mip_rel_gap=rh_gap, time_limit=eff_rh_tl, strict_future_exog=strict_future_exog, price_col_idx=price_col_idx, warehouse_buffer_pct=warehouse_buffer_pct, exog_mask_col_idx=exog_mask_col_idx, add_cost_aware_shift=add_cost_aware_shift, pack_mode=pack_mode)
 
 
-def run_predict_then_optimize(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_limit: float = 60.0, history_df: pd.DataFrame | None = None, base_data: dict | None = None, scale_to_base: bool = True, strict_future_exog: bool = True, block_on_scale_mismatch: bool = True, enforce_sku_lot_rules: bool = False, rh_time_limit: float | None = None) -> dict:
+def run_predict_then_optimize(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_limit: float = 60.0, history_df: pd.DataFrame | None = None, base_data: dict | None = None, scale_to_base: bool = True, strict_future_exog: bool = True, block_on_scale_mismatch: bool = True, enforce_sku_lot_rules: bool = False, rh_time_limit: float | None = None, warehouse_buffer_pct: float = 0.15, add_cost_aware_shift: bool = True, pack_mode: str = "auto") -> dict:
     history_df, base_data, horizon, total_weeks, p_lead, cost_ratios = _prepare_pto_inputs(history_df, base_data)
     train_weeks = total_weeks - horizon
     if train_weeks < 24:
@@ -1051,9 +1051,9 @@ def run_predict_then_optimize(service_level: float = 0.95, mip_rel_gap: float = 
     base_act = evaluate_plan(act_data, solve_heuristic_baseline(fc_data)["q"])
     eff_rh_tl = float(rh_time_limit) if rh_time_limit is not None else min(float(time_limit), 4.0)
     jobs = [
-        ("milp", "pto", fc_data, mip_rel_gap, time_limit),
-        ("milp", "oracle", act_data, mip_rel_gap, time_limit),
-        ("rh", "rh", act_data, seg["cluster_series"], seg.get("cluster_exog", {}), fc, train_weeks, max(mip_rel_gap, 0.015), eff_rh_tl, strict_future_exog, seg.get("exog_price_col_idx"), seg.get("exog_mask_col_idx")),
+        ("milp", "pto", fc_data, mip_rel_gap, time_limit, pack_mode),
+        ("milp", "oracle", act_data, mip_rel_gap, time_limit, pack_mode),
+        ("rh", "rh", act_data, seg["cluster_series"], seg.get("cluster_exog", {}), fc, train_weeks, max(mip_rel_gap, 0.015), eff_rh_tl, strict_future_exog, seg.get("exog_price_col_idx"), seg.get("exog_mask_col_idx"), warehouse_buffer_pct, add_cost_aware_shift, pack_mode),
     ]
     try:
         with ProcessPoolExecutor(max_workers=min(3, os.cpu_count() or 2)) as ex:
@@ -1104,7 +1104,7 @@ def run_predict_then_optimize(service_level: float = 0.95, mip_rel_gap: float = 
     }
 
 
-def run_live_plan(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_limit: float = 60.0, history_df: pd.DataFrame | None = None, base_data: dict | None = None, scale_to_base: bool = True, strict_future_exog: bool = True, warehouse_buffer_pct: float = 0.0, block_on_scale_mismatch: bool = True, enforce_sku_lot_rules: bool = False) -> dict:
+def run_live_plan(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_limit: float = 60.0, history_df: pd.DataFrame | None = None, base_data: dict | None = None, scale_to_base: bool = True, strict_future_exog: bool = True, warehouse_buffer_pct: float = 0.0, block_on_scale_mismatch: bool = True, enforce_sku_lot_rules: bool = False, pack_mode: str = "strict_milp") -> dict:
     history_df, base_data, horizon, total_weeks, p_lead, cost_ratios = _prepare_pto_inputs(history_df, base_data)
     if total_weeks < 24:
         return {"success": False, "message": f"History needs at least 24 weeks for live planning (got {total_weeks})."}
@@ -1141,7 +1141,7 @@ def run_live_plan(service_level: float = 0.95, mip_rel_gap: float = 5e-3, time_l
         cid = sku["id"]
         sku["demand"] = fc["cost_aware_forecasts"][cid].tolist()
         sku["safety_stock"] = float(fc["safety_stocks"][cid])
-    live_plan = solve_milp(live_data, mip_rel_gap=mip_rel_gap, time_limit=time_limit)
+    live_plan = solve_milp(live_data, mip_rel_gap=mip_rel_gap, time_limit=time_limit, pack_mode=pack_mode)
     if not live_plan.get("success"):
         return {"success": False, "message": live_plan.get("message") or "Live MILP solve failed", "failed_data": live_data}
     disaggregated_orders_df = disaggregate_cluster_orders(live_plan["q"], live_data, history_df, seg, train_weeks=total_weeks, start_week=total_weeks + 1, scale_to_base=scale_to_base, enforce_sku_lot_rules=enforce_sku_lot_rules)

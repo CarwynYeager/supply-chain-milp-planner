@@ -11,7 +11,8 @@ import numpy as np
 
 DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "supply_chain_dataset.json"
 SAFETY_PENALTY_MULT = 3.0
-_SOLVE_CACHE: dict[tuple[str, float, bool], dict] = {}
+VALID_PACK_MODES = ("strict_milp", "relaxed_round", "auto")
+_SOLVE_CACHE: dict[tuple[str, float, bool, str], dict] = {}
 _CACHE_LOCK = threading.Lock()
 
 
@@ -300,24 +301,198 @@ def evaluate_plan(data: dict, q: np.ndarray, arrays: dict | None = None) -> dict
     }
 
 
-def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, use_cache: bool = True, allow_warehouse_slack: bool = False) -> dict:
-    ok, err = validate_sc_data(data, min_horizon=1, allow_init_over_capacity=allow_warehouse_slack)
-    if not ok:
-        return _fail(-1, f"Invalid input data: {err}", 0.0)
-    key = (json.dumps(data, sort_keys=True, separators=(",", ":")), float(mip_rel_gap), bool(allow_warehouse_slack)) if use_cache else None
-    if key is not None:
-        with _CACHE_LOCK:
-            if key in _SOLVE_CACHE:
-                return _clone(_SOLVE_CACHE[key])
+def _step_down_order(q: np.ndarray, s: int, i: int, t: int, step_i: float, is_int: bool, moq_val: float, excess: float = 0.0) -> None:
+    cur = float(q[s, i, t])
+    if cur <= 1e-9:
+        return
+    if is_int:
+        cur_u = int(round(cur / step_i))
+        min_u = int(np.ceil(moq_val / step_i - 1e-9)) if moq_val > 1e-12 else 1
+        q[s, i, t] = float((cur_u - 1) * step_i) if cur_u > min_u else 0.0
+    else:
+        nxt = cur - max(excess, 1e-6)
+        q[s, i, t] = float(nxt) if nxt >= moq_val - 1e-9 and nxt > 1e-9 else 0.0
 
+
+def _round_q_to_pack_steps(
+    data: dict,
+    q_cont: np.ndarray,
+    d_raw: np.ndarray,
+    a: dict,
+    steps: np.ndarray,
+    is_int_ord: np.ndarray,
+    allow_warehouse_slack: bool,
+) -> tuple[np.ndarray, dict] | None:
+    S, N, T, w_max = a["S"], a["N"], a["T"], a["w_max"]
+    moq_mat = a["moq_mults"][:, None] * a["base_moqs"][None, :]
+    order_eps = _order_eps(q_cont, moq_mat)
+    q_base = np.where((d_raw > 0.5) & (q_cont > order_eps), q_cont, 0.0)
+    leads = a["leads"]
+    vols = a["vols"]
+    best_cand: tuple[np.ndarray, dict] | None = None
+
+    for mode in ("nearest", "ceil", "floor"):
+        q = q_base.copy()
+        for s_idx, lead in enumerate(leads):
+            for t in range(T):
+                if t + lead >= T:
+                    q[s_idx, :, t] = 0.0
+                    continue
+                for i in range(N):
+                    if not is_int_ord[i] or q[s_idx, i, t] <= 1e-9:
+                        continue
+                    step_i = float(steps[i])
+                    u_cont = q[s_idx, i, t] / step_i
+                    min_u = int(np.ceil(moq_mat[s_idx, i] / step_i - 1e-9)) if moq_mat[s_idx, i] > 1e-12 else 1
+                    cap_u = int(np.floor(a["caps"][s_idx, t] / step_i + 1e-9))
+                    if cap_u < min_u:
+                        q[s_idx, i, t] = 0.0
+                        continue
+                    if mode == "nearest":
+                        u = int(np.round(u_cont))
+                    elif mode == "ceil":
+                        u = int(np.ceil(u_cont - 1e-9))
+                    else:
+                        u = int(np.floor(u_cont + 1e-9))
+                    q[s_idx, i, t] = float(max(min_u, min(cap_u, u)) * step_i) if u > 0 else 0.0
+
+        for s_idx in range(S):
+            for t in range(T):
+                for _ in range(N * 4 + 16):
+                    excess = float(np.sum(q[s_idx, :, t]) - a["caps"][s_idx, t])
+                    if excess <= 1e-6:
+                        break
+                    active = [i for i in range(N) if q[s_idx, i, t] > 1e-9]
+                    if not active:
+                        break
+                    pick = max(
+                        active,
+                        key=lambda i: (
+                            1 if q[s_idx, i, t] > q_base[s_idx, i, t] + 1e-9 else 0,
+                            float(q[s_idx, i, t] - q_base[s_idx, i, t]),
+                            float(steps[i] if is_int_ord[i] else q[s_idx, i, t]),
+                        ),
+                    )
+                    _step_down_order(q, s_idx, pick, t, float(steps[pick]), bool(is_int_ord[pick]), float(moq_mat[s_idx, pick]), excess)
+
+        m = evaluate_plan(data, q, arrays=a)
+        for _ in range(max(N * T * 2, 32)):
+            wh_bad = (not allow_warehouse_slack) and ((not m["warehouse_ok"]) or (a["enforce_peak_receipt_cap"] and not m["peak_receipt_ok"]))
+            bud_bad = not m["budget_ok"]
+            if not wh_bad and not bud_bad:
+                break
+            changed = False
+            if wh_bad:
+                wh_u = m["warehouse_usage"]
+                mw_u = m["midweek_receipt_volume"]
+                bad_ts = [
+                    t for t in range(T)
+                    if wh_u[t] > w_max + 1e-6 or (a["enforce_peak_receipt_cap"] and mw_u[t] > w_max + 1e-6)
+                ]
+                if bad_ts:
+                    t_viol = bad_ts[0]
+                    cands = [
+                        (s_idx, i, t_ord)
+                        for s_idx, lead in enumerate(leads)
+                        for i in range(N)
+                        for t_ord in range(t_viol - lead + 1)
+                        if t_ord >= 0 and q[s_idx, i, t_ord] > 1e-9 and vols[i] > 1e-12
+                    ]
+                    if cands:
+                        s_p, i_p, t_p = max(
+                            cands,
+                            key=lambda idx: (
+                                1 if q[idx[0], idx[1], idx[2]] > q_base[idx[0], idx[1], idx[2]] + 1e-9 else 0,
+                                float(vols[idx[1]] * (steps[idx[1]] if is_int_ord[idx[1]] else 1.0)),
+                                idx[2] + leads[idx[0]],
+                            ),
+                        )
+                        _step_down_order(q, s_p, i_p, t_p, float(steps[i_p]), bool(is_int_ord[i_p]), float(moq_mat[s_p, i_p]))
+                        changed = True
+            elif bud_bad:
+                wb = a["weekly_budget"]
+                bad_w = [t for t, sp in enumerate(m["weekly_spend"]) if wb is not None and sp > wb + 1e-4]
+                cands = [
+                    (s_idx, i, t)
+                    for s_idx in range(S)
+                    for i in range(N)
+                    for t in (bad_w if bad_w else range(T))
+                    if q[s_idx, i, t] > 1e-9
+                ]
+                if cands:
+                    s_p, i_p, t_p = max(
+                        cands,
+                        key=lambda idx: (
+                            1 if q[idx[0], idx[1], idx[2]] > q_base[idx[0], idx[1], idx[2]] + 1e-9 else 0,
+                            float(a["base_costs"][idx[1]] * a["p_mults"][idx[0]] * (steps[idx[1]] if is_int_ord[idx[1]] else 1.0)),
+                        ),
+                    )
+                    _step_down_order(q, s_p, i_p, t_p, float(steps[i_p]), bool(is_int_ord[i_p]), float(moq_mat[s_p, i_p]))
+                    changed = True
+            if not changed:
+                break
+            m = evaluate_plan(data, q, arrays=a)
+
+        if (not m["end_inv_ok"]) or (not m["fill_rate_ok"]):
+            sup_order = sorted(range(S), key=lambda s_idx: (float(a["p_mults"][s_idx]), leads[s_idx]))
+            for _ in range(max(N * T, 16)):
+                if m["end_inv_ok"] and m["fill_rate_ok"]:
+                    break
+                if not m["end_inv_ok"]:
+                    bad_skus = [i for i in range(N) if m["inventory"][i, -1] < a["safeties"][i] - 1e-6]
+                else:
+                    bad_skus = sorted(range(N), key=lambda i: float(m["sku_fill_rates"][i]))
+                if not bad_skus:
+                    break
+                i_need = bad_skus[0]
+                step_i = float(steps[i_need])
+                added = False
+                for s_idx in sup_order:
+                    lead = leads[s_idx]
+                    for t in range(T - lead - 1, -1, -1):
+                        cur = float(q[s_idx, i_need, t])
+                        min_u = int(np.ceil(moq_mat[s_idx, i_need] / step_i - 1e-9)) if moq_mat[s_idx, i_need] > 1e-12 else 1
+                        inc = step_i if (cur > 1e-9 or not is_int_ord[i_need]) else float(min_u * step_i)
+                        if cur <= 1e-9 and not is_int_ord[i_need] and moq_mat[s_idx, i_need] > 1e-12:
+                            inc = float(moq_mat[s_idx, i_need])
+                        if float(np.sum(q[s_idx, :, t])) + inc > a["caps"][s_idx, t] + 1e-6:
+                            continue
+                        q_try = q.copy()
+                        q_try[s_idx, i_need, t] = cur + inc
+                        m_try = evaluate_plan(data, q_try, arrays=a)
+                        wh_ok = allow_warehouse_slack or (m_try["warehouse_ok"] and m_try["peak_receipt_ok"])
+                        if wh_ok and m_try["budget_ok"]:
+                            q, m = q_try, m_try
+                            added = True
+                            break
+                    if added:
+                        break
+                if not added:
+                    break
+
+        feasible_ok = (m["supplier_cap_ok"] and m["moq_ok"] and m["end_inv_ok"] and m["budget_ok"] and m["pack_ok"] and m["fill_rate_ok"]) if allow_warehouse_slack else is_plan_feasible(m)
+        if feasible_ok and (best_cand is None or float(m["total_cost"]) < float(best_cand[1]["total_cost"])):
+            best_cand = (q, m)
+    return best_cand
+
+
+def _solve_milp_core(
+    data: dict,
+    a: dict,
+    steps: np.ndarray,
+    is_int_ord: np.ndarray,
+    mip_rel_gap: float,
+    time_limit: float,
+    allow_warehouse_slack: bool,
+    relax_q_integrality: bool,
+) -> dict:
     from scipy.optimize import Bounds, LinearConstraint, milp
     from scipy.sparse import csc_matrix
 
-    t0, a = time.perf_counter(), extract_arrays(data)
+    t0 = time.perf_counter()
     S, N, T, w_max = a["S"], a["N"], a["T"], a["w_max"]
     n_q, n_inv = S * N * T, N * T
     joint_rep = a["joint_replenishment"]
-    steps, is_int_ord = _effective_order_steps(a["pack_sizes"], a["integer_orders"])
     n_z = (S * T) if joint_rep else 0
     n_wover = T if allow_warehouse_slack else 0
     off_d, off_inv, off_bo, off_ss = n_q, 2 * n_q, 2 * n_q + n_inv, 2 * n_q + 2 * n_inv
@@ -359,7 +534,7 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
             cum_deficit = np.cumsum(a["demands"][i] - a["in_transit"][i]) + a["safeties"][i] + a["init_bo"][i] - a["inits"][i]
             for t in range(T):
                 ix, id_, arr = (s * N + i) * T + t, off_d + (s * N + i) * T + t, t + lead
-                if is_int_ord[i]:
+                if is_int_ord[i] and not relax_q_integrality:
                     integrality[ix] = 1
                 c[ix], c[id_] = uc * step_i, a["line_costs"][s] if joint_rep else a["k_costs"][s]
                 if arr >= T:
@@ -477,19 +652,112 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
         return _fail(int(res.status), str(res.message), dt)
     q_raw = res.x[:n_q].reshape((S, N, T)) * steps[None, :, None]
     d_raw = res.x[off_d : off_d + n_q].reshape((S, N, T))
+    w_over_vals = res.x[off_wover : off_wover + T] if allow_warehouse_slack else np.zeros(T)
+    dual_bound = getattr(res, "mip_dual_bound", None)
+
+    if relax_q_integrality:
+        rounded = _round_q_to_pack_steps(data, q_raw, d_raw, a, steps, is_int_ord, allow_warehouse_slack)
+        if rounded is None:
+            return _fail(int(res.status), f"Relaxed-pack rounding failed to find feasible integer lot plan: {res.message}", dt)
+        _, m = rounded
+        if allow_warehouse_slack:
+            m_wh = np.array(m["warehouse_usage"], dtype=float)
+            slack_used = np.maximum(0.0, m_wh - w_max)
+            if a["enforce_peak_receipt_cap"]:
+                mw_arr = np.array(m["midweek_receipt_volume"], dtype=float)
+                slack_used = np.maximum(slack_used, np.maximum(0.0, mw_arr - w_max))
+            max_slack = float(np.max(slack_used)) if len(slack_used) > 0 else 0.0
+            any_slack = bool(np.any(slack_used > 1e-5))
+            obj_val = float(m["total_cost"]) + float(np.sum(slack_used * c[off_wover : off_wover + T]))
+        else:
+            max_slack = 0.0
+            any_slack = False
+            obj_val = float(m["total_cost"])
+        if dual_bound is not None and np.isfinite(float(dual_bound)) and np.isfinite(obj_val):
+            achieved_gap = float(max(0.0, obj_val - float(dual_bound)) / max(1.0, obj_val))
+        else:
+            achieved_gap = None
+        return {
+            "success": True,
+            "optimal": False,
+            "status": int(res.status),
+            "message": f"Relaxed-q MILP with pack-step rounding ({res.message})",
+            "objective": obj_val,
+            "achieved_gap": achieved_gap,
+            "solve_time_sec": float(dt),
+            "warehouse_slack_used": any_slack,
+            "max_warehouse_slack": max_slack,
+            "pack_mode_used": "relaxed_round",
+            **m,
+        }
+
     order_eps = _order_eps(q_raw, a["moq_mults"][:, None] * a["base_moqs"][None, :])
     m = evaluate_plan(data, np.where((d_raw > 0.5) & (q_raw > order_eps), q_raw, 0.0), arrays=a)
     feasible_ok = (m["supplier_cap_ok"] and m["moq_ok"] and m["end_inv_ok"] and m["budget_ok"] and m["pack_ok"] and m["fill_rate_ok"]) if allow_warehouse_slack else is_plan_feasible(m)
     if not feasible_ok:
         return _fail(int(res.status), f"Solution violated operational constraints: {res.message}", dt)
-    w_over_vals = res.x[off_wover : off_wover + T] if allow_warehouse_slack else np.zeros(T)
-    dual_bound = getattr(res, "mip_dual_bound", None)
     if dual_bound is not None and np.isfinite(float(dual_bound)) and np.isfinite(float(res.fun)):
         achieved_gap = float(abs(float(res.fun) - float(dual_bound)) / max(1.0, abs(float(res.fun))))
     else:
         achieved_gap = None
-    out = {"success": True, "optimal": bool(res.success), "status": int(res.status), "message": str(res.message), "objective": float(res.fun), "achieved_gap": achieved_gap, "solve_time_sec": float(dt), "warehouse_slack_used": bool(np.any(w_over_vals > 1e-5)), "max_warehouse_slack": float(np.max(w_over_vals)) if len(w_over_vals) > 0 else 0.0, **m}
-    if key is not None and out["optimal"]:
+    return {
+        "success": True,
+        "optimal": bool(res.success),
+        "status": int(res.status),
+        "message": str(res.message),
+        "objective": float(res.fun),
+        "achieved_gap": achieved_gap,
+        "solve_time_sec": float(dt),
+        "warehouse_slack_used": bool(np.any(w_over_vals > 1e-5)),
+        "max_warehouse_slack": float(np.max(w_over_vals)) if len(w_over_vals) > 0 else 0.0,
+        "pack_mode_used": "strict_milp",
+        **m,
+    }
+
+
+def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, use_cache: bool = True, allow_warehouse_slack: bool = False, pack_mode: str = "strict_milp") -> dict:
+    if pack_mode not in VALID_PACK_MODES:
+        return _fail(-1, f"Invalid pack_mode: {pack_mode!r}. Expected one of {VALID_PACK_MODES}.", 0.0)
+    ok, err = validate_sc_data(data, min_horizon=1, allow_init_over_capacity=allow_warehouse_slack)
+    if not ok:
+        return _fail(-1, f"Invalid input data: {err}", 0.0)
+    key = (json.dumps(data, sort_keys=True, separators=(",", ":")), float(mip_rel_gap), bool(allow_warehouse_slack), str(pack_mode)) if use_cache else None
+    if key is not None:
+        with _CACHE_LOCK:
+            if key in _SOLVE_CACHE:
+                return _clone(_SOLVE_CACHE[key])
+
+    a = extract_arrays(data)
+    steps, is_int_ord = _effective_order_steps(a["pack_sizes"], a["integer_orders"])
+    has_int_q = bool(np.any(is_int_ord))
+
+    if pack_mode == "strict_milp" or not has_int_q:
+        out = _solve_milp_core(data, a, steps, is_int_ord, mip_rel_gap, time_limit, allow_warehouse_slack, relax_q_integrality=False)
+    elif pack_mode == "relaxed_round":
+        out = _solve_milp_core(data, a, steps, is_int_ord, mip_rel_gap, time_limit, allow_warehouse_slack, relax_q_integrality=True)
+    else:
+        t_start = time.perf_counter()
+        strict_tl = max(0.5, 0.70 * float(time_limit))
+        strict_out = _solve_milp_core(data, a, steps, is_int_ord, mip_rel_gap, strict_tl, allow_warehouse_slack, relax_q_integrality=False)
+        strict_gap = strict_out.get("achieved_gap")
+        if strict_out.get("success") and (strict_gap is None or float(strict_gap) <= 0.20):
+            out = strict_out
+        elif int(strict_out.get("status", -1)) == 2 and not strict_out.get("success"):
+            out = strict_out
+        else:
+            elapsed = time.perf_counter() - t_start
+            rem_tl = max(0.5, float(time_limit) - elapsed)
+            if float(time_limit) >= 2.0:
+                rem_tl = max(rem_tl, min(float(time_limit), 1.5))
+            rel_out = _solve_milp_core(data, a, steps, is_int_ord, mip_rel_gap, rem_tl, allow_warehouse_slack, relax_q_integrality=True)
+            total_dt = time.perf_counter() - t_start
+            if rel_out.get("success") and (not strict_out.get("success") or float(rel_out["total_cost"]) < float(strict_out["total_cost"])):
+                out = rel_out
+            else:
+                out = strict_out
+            out["solve_time_sec"] = float(total_dt)
+
+    if key is not None and out.get("optimal"):
         with _CACHE_LOCK:
             if len(_SOLVE_CACHE) >= 256:
                 _SOLVE_CACHE.pop(next(iter(_SOLVE_CACHE)))
