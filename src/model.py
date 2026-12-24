@@ -211,6 +211,21 @@ def is_plan_feasible(plan: dict) -> bool:
     )
 
 
+def is_operational_feasible(plan: dict) -> bool:
+    return bool(
+        plan.get("warehouse_ok", False)
+        and plan.get("peak_receipt_ok", False)
+        and plan.get("supplier_cap_ok", False)
+        and plan.get("moq_ok", False)
+        and plan.get("budget_ok", False)
+        and plan.get("cash_outflow_ok", True)
+        and plan.get("supplier_share_ok", True)
+        and plan.get("overrides_ok", True)
+        and plan.get("pack_ok", False)
+        and plan.get("fill_rate_ok", True)
+    )
+
+
 def evaluate_plan(data: dict, q: np.ndarray, arrays: dict | None = None) -> dict:
     a = extract_arrays(data) if arrays is None else arrays
     S, N, T, w_max = a["S"], a["N"], a["T"], a["w_max"]
@@ -784,7 +799,10 @@ def _solve_milp_core(
             add([off_bo + i * T + t for i in range(N) for t in range(T)], [1.0] * n_inv, -np.inf, (1.0 - a["min_fill_rate"]) * tot_dem)
 
     eff_gap = min(float(mip_rel_gap), 1e-3) if allow_warehouse_slack else float(mip_rel_gap)
-    res = milp(c=c, integrality=integrality, bounds=Bounds(lb, ub), constraints=LinearConstraint(csc_matrix((vals, (rows, cols)), shape=(rid, n_vars)), np.array(lb_c), np.array(ub_c)), options={"mip_rel_gap": eff_gap, "time_limit": time_limit})
+    rem_solver_tl = float(time_limit) - (time.perf_counter() - t0)
+    if rem_solver_tl <= 0.05:
+        return _fail(1, "Time limit reached during model construction.", time.perf_counter() - t0)
+    res = milp(c=c, integrality=integrality, bounds=Bounds(lb, ub), constraints=LinearConstraint(csc_matrix((vals, (rows, cols)), shape=(rid, n_vars)), np.array(lb_c), np.array(ub_c)), options={"mip_rel_gap": eff_gap, "time_limit": rem_solver_tl})
     dt = time.perf_counter() - t0
     if res.x is None:
         return _fail(int(res.status), str(res.message), dt)

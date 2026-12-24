@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from src.baseline import solve_heuristic_baseline, solve_silver_meal_baseline
-from src.model import SAFETY_PENALTY_MULT, _order_eps, evaluate_plan, extract_arrays, is_plan_feasible, load_sc_data, solve_milp
+from src.model import SAFETY_PENALTY_MULT, _order_eps, evaluate_plan, extract_arrays, is_operational_feasible, is_plan_feasible, load_sc_data, solve_milp
 
 HISTORY_PATH = Path(__file__).resolve().parent.parent / "data" / "online_retail_II_sku_weekly_train92.csv"
 SYNTHETIC_HISTORY_PATH = Path(__file__).resolve().parent.parent / "data" / "retail_sku_history.csv"
@@ -751,25 +751,35 @@ def solve_rolling_horizon_pto(act_data: dict, cluster_series: dict, cluster_exog
                 if buf > 0.0 and init_vol_t <= w_nom + 1e-6:
                     target_wh = w_nom * (1.0 - buf)
                     sub["warehouse_capacity"] = max(target_wh, min(w_nom, init_vol_t + 1e-3))
-                sub_res = solve_milp(sub, max(mip_rel_gap, 0.015), float(time_limit), use_cache=False, pack_mode=pack_mode)
+                wk_budget = float(time_limit)
+                sub_res = solve_milp(sub, max(mip_rel_gap, 0.015), wk_budget, use_cache=False, pack_mode=pack_mode)
                 wk_solve_time += float(sub_res.get("solve_time_sec") or 0.0)
                 if not sub_res.get("success") and float(sub["warehouse_capacity"]) < w_nom - 1e-6:
-                    sub["warehouse_capacity"] = w_nom
-                    sub_res = solve_milp(sub, max(mip_rel_gap, 0.015), float(time_limit), use_cache=False, pack_mode=pack_mode)
-                    wk_solve_time += float(sub_res.get("solve_time_sec") or 0.0)
-                if not sub_res.get("success") and add_cost_aware_shift:
+                    rem_wk = wk_budget - wk_solve_time
+                    if rem_wk >= 0.25:
+                        sub["warehouse_capacity"] = w_nom
+                        sub_res = solve_milp(sub, max(mip_rel_gap, 0.015), rem_wk, use_cache=False, pack_mode=pack_mode)
+                        wk_solve_time += float(sub_res.get("solve_time_sec") or 0.0)
+                sub_noshift = None
+                if add_cost_aware_shift:
                     sub_noshift = copy.deepcopy(sub)
                     sub_noshift["warehouse_capacity"] = w_nom
                     for sku, raw_d in zip(sub_noshift["skus"], raw_preds):
                         sku["demand"] = raw_d
-                    sub_res = solve_milp(sub_noshift, max(mip_rel_gap, 0.015), float(time_limit), use_cache=False, pack_mode=pack_mode)
-                    wk_solve_time += float(sub_res.get("solve_time_sec") or 0.0)
+                if not sub_res.get("success") and sub_noshift is not None:
+                    rem_wk = wk_budget - wk_solve_time
+                    if rem_wk >= 0.25:
+                        sub_res = solve_milp(sub_noshift, max(mip_rel_gap, 0.015), rem_wk, use_cache=False, pack_mode=pack_mode)
+                        wk_solve_time += float(sub_res.get("solve_time_sec") or 0.0)
                 if not sub_res.get("success"):
-                    sub["warehouse_capacity"] = w_nom
-                    sub_res = solve_milp(sub, max(mip_rel_gap, 0.015), float(time_limit), use_cache=False, allow_warehouse_slack=True, pack_mode=pack_mode)
-                    wk_solve_time += float(sub_res.get("solve_time_sec") or 0.0)
-                    if sub_res.get("success"):
-                        soft_slack_weeks.append(t + 1)
+                    rem_wk = wk_budget - wk_solve_time
+                    if rem_wk >= 0.25:
+                        slack_sub = sub_noshift if sub_noshift is not None else sub
+                        slack_sub["warehouse_capacity"] = w_nom
+                        sub_res = solve_milp(slack_sub, max(mip_rel_gap, 0.015), rem_wk, use_cache=False, allow_warehouse_slack=True, pack_mode=pack_mode)
+                        wk_solve_time += float(sub_res.get("solve_time_sec") or 0.0)
+                        if sub_res.get("success"):
+                            soft_slack_weeks.append(t + 1)
                 if sub_res.get("achieved_gap") is not None:
                     wk_gap = float(sub_res["achieved_gap"])
             weekly_solve_times.append(round(wk_solve_time, 6))
@@ -1116,6 +1126,9 @@ def run_predict_then_optimize(service_level: float = 0.95, mip_rel_gap: float = 
         "oracle_on_actual": oracle_act,
         "pto_feasible": is_plan_feasible(pto_act),
         "rolling_pto_feasible": is_plan_feasible(rh_act),
+        "rolling_pto_operational_feasible": is_operational_feasible(rh_act),
+        "rolling_pto_end_inv_ok": bool(rh_act.get("end_inv_ok", True)),
+        "rolling_pto_warehouse_ok": bool(rh_act.get("warehouse_ok", True)),
         "baseline_feasible": is_plan_feasible(base_act),
         "rolling_baseline_feasible": is_plan_feasible(rh_base_act),
         "rolling_silver_meal_feasible": is_plan_feasible(rh_sm_act),

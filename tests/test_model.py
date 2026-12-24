@@ -745,3 +745,57 @@ def test_select_pareto_knee_rejects_concave_middle_point() -> None:
         {"success": True, "fill_rate": 1.00, "total_cost": 200.0},
     ]
     assert _select_pareto_knee(concave_pts) == 0
+
+
+def test_is_operational_feasible_separates_end_inv_but_keeps_fill_rate() -> None:
+    from src.model import is_operational_feasible, is_plan_feasible
+
+    base_metrics = {
+        "warehouse_ok": True,
+        "peak_receipt_ok": True,
+        "supplier_cap_ok": True,
+        "moq_ok": True,
+        "end_inv_ok": False,
+        "budget_ok": True,
+        "cash_outflow_ok": True,
+        "supplier_share_ok": True,
+        "overrides_ok": True,
+        "pack_ok": True,
+        "fill_rate_ok": True,
+    }
+    assert is_plan_feasible(base_metrics) is False
+    assert is_operational_feasible(base_metrics) is True
+
+    low_fill = dict(base_metrics, end_inv_ok=True, fill_rate_ok=False)
+    assert is_operational_feasible(low_fill) is False
+
+
+def test_pack_mode_auto_respects_time_limit(monkeypatch) -> None:
+    import src.model as mdl
+
+    sc = load_sc_data()
+    for sku in sc["skus"]:
+        sku["pack_size"] = 12.0
+    sc["integer_orders"] = True
+    seen_tls = []
+
+    def fake_core(data, a, steps, is_int_ord, mip_rel_gap, time_limit, allow_warehouse_slack, relax_q_integrality=False):
+        seen_tls.append((relax_q_integrality, float(time_limit)))
+        return {
+            "success": True,
+            "optimal": False,
+            "status": 1,
+            "message": "Time limit",
+            "achieved_gap": 0.50,
+            "solve_time_sec": float(time_limit),
+            "total_cost": 100.0,
+        }
+
+    monkeypatch.setattr(mdl, "_solve_milp_core", fake_core)
+    out = mdl.solve_milp(sc, mip_rel_gap=0.01, time_limit=2.0, use_cache=False, pack_mode="auto")
+    assert out["success"] is True
+    assert len(seen_tls) == 2
+    assert seen_tls[0] == (False, 1.4)
+    assert seen_tls[1][0] is True
+    assert 1.5 - 1e-6 <= seen_tls[1][1] <= 2.0 + 1e-6
+

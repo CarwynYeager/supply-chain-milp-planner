@@ -1180,3 +1180,73 @@ def test_rh_retries_without_cost_aware_shift_before_soft_slack(monkeypatch: pyte
     assert 1 not in res["soft_slack_weeks"]
     assert res["failed_weeks"] == []
     assert res["supplier_cap_ok"] is True
+
+
+def test_rh_soft_slack_uses_unshifted_demand(monkeypatch) -> None:
+    import src.predict_optimize as po
+
+    sc = po.load_sc_data()
+    df = po.load_retail_history()
+    seg = po.segment_skus(df, train_weeks=92, base_data=sc, scale_to_base=True, strict_future_exog=True)
+    fc = po.forecast_cluster_demands(
+        seg["cluster_series"],
+        train_weeks=92,
+        horizon=12,
+        service_level=0.95,
+        lead_times={s["id"]: 1 for s in sc["skus"]},
+        cluster_exog=seg["cluster_exog"],
+        strict_future_exog=True,
+        price_col_idx=seg["exog_price_col_idx"],
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+    )
+    act_data = copy.deepcopy(sc)
+    for sa in act_data["skus"]:
+        cid = sa["id"]
+        sa["demand"] = fc["actuals"][cid].tolist()
+        sa["safety_stock"] = float(fc["safety_stocks"][cid])
+    fc["cost_aware_shifts"] = {s["id"]: 50.0 for s in act_data["skus"]}
+
+    orig_solve_milp = po.solve_milp
+    slack_demands = []
+
+    def spy_solve_milp(data_arg: dict, *args, **kwargs) -> dict:
+        if len(data_arg["skus"][0]["demand"]) == 12:
+            if kwargs.get("allow_warehouse_slack", False):
+                slack_demands.append(float(data_arg["skus"][0]["demand"][0]))
+                return orig_solve_milp(data_arg, *args, **kwargs)
+            return {"success": False, "optimal": False, "solve_time_sec": 0.05}
+        return orig_solve_milp(data_arg, *args, **kwargs)
+
+    monkeypatch.setattr(po, "solve_milp", spy_solve_milp)
+    res = po.solve_rolling_horizon_pto(
+        act_data,
+        seg["cluster_series"],
+        seg["cluster_exog"],
+        fc,
+        train_weeks=92,
+        mip_rel_gap=0.015,
+        time_limit=2.0,
+        strict_future_exog=True,
+        price_col_idx=seg["exog_price_col_idx"],
+        warehouse_buffer_pct=0.0,
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+        add_cost_aware_shift=True,
+        pack_mode="auto",
+    )
+    assert 1 in res["soft_slack_weeks"]
+    assert len(slack_demands) == 1
+    assert abs(slack_demands[0] - float(fc["forecasts"]["SKU-01"][0])) < 1e-4
+
+
+def test_run_pto_exposes_operational_feasibility_keys() -> None:
+    import src.predict_optimize as po
+
+    res = po.run_predict_then_optimize(time_limit=5.0, rh_time_limit=1.0)
+    assert res["success"] is True
+    assert "rolling_pto_operational_feasible" in res
+    assert "rolling_pto_end_inv_ok" in res
+    assert "rolling_pto_warehouse_ok" in res
+    assert isinstance(res["rolling_pto_operational_feasible"], bool)
+    assert isinstance(res["rolling_pto_end_inv_ok"], bool)
+    assert isinstance(res["rolling_pto_warehouse_ok"], bool)
+

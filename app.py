@@ -10,7 +10,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 from src.baseline import solve_heuristic_baseline, solve_silver_meal_baseline
-from src.model import DATA_PATH, audit_economic_parameters, compute_override_impact, diagnose_infeasibility, is_plan_feasible, load_sc_data, solve_milp, validate_sc_data
+from src.model import DATA_PATH, audit_economic_parameters, compute_override_impact, diagnose_infeasibility, is_operational_feasible, is_plan_feasible, load_sc_data, solve_milp, validate_sc_data
 from src.predict_optimize import HISTORY_PATH, audit_retail_history, clean_retail_history_df, get_custom_csv_scale_warning, normalize_retail_history_df, run_live_plan, run_predict_then_optimize, validate_retail_history
 from src.reporting import (
     _apply_policy,
@@ -823,12 +823,20 @@ def main() -> None:
                     _plot_tab4_forecast(fc, start_wk, horizon_bt, f"Inspect Forecast vs. Actual (Test Weeks {start_wk}-{start_wk + horizon_bt - 1})", "{sku}: {horizon}-Week Out-of-Sample Forecast vs. Actual Demand", service_alpha, "forecasts", "ML Forecast", "actuals", "Actual Demand", second_dash="dash")
                     st.subheader("Realized Financial & Service Performance")
                     pto_rh = pto_res.get("rolling_pto_on_actual")
+                    all_feas_keys = ("warehouse_ok", "peak_receipt_ok", "supplier_cap_ok", "moq_ok", "end_inv_ok", "budget_ok", "cash_outflow_ok", "supplier_share_ok", "overrides_ok", "pack_ok", "fill_rate_ok")
                     feas_checks = [("Predict-then-Optimize (Open-Loop)", pto_opt, pto_res.get("pto_feasible", True)), ("Order-up-to Baseline", pto_base, pto_res.get("baseline_feasible", True))]
-                    if pto_rh is not None:
-                        feas_checks.insert(1, ("Rolling-Horizon Cost-Aware PTO", pto_rh, pto_res.get("rolling_pto_feasible", True)))
                     for label_f, plan_f, flag_f in feas_checks:
                         if not flag_f:
-                            st.warning(f"{label_f} violated realized constraints on actual demand: {', '.join(k for k in ('warehouse_ok', 'peak_receipt_ok', 'supplier_cap_ok', 'moq_ok', 'end_inv_ok', 'budget_ok', 'pack_ok') if not plan_f.get(k, True))}.")
+                            st.warning(f"{label_f} violated realized constraints on actual demand: {', '.join(k for k in all_feas_keys if not plan_f.get(k, True))}.")
+                    if pto_rh is not None:
+                        rh_op_ok = bool(pto_res.get("rolling_pto_operational_feasible", is_operational_feasible(pto_rh)))
+                        rh_wh_ok = bool(pto_res.get("rolling_pto_warehouse_ok", pto_rh.get("warehouse_ok", True)))
+                        rh_end_ok = bool(pto_res.get("rolling_pto_end_inv_ok", pto_rh.get("end_inv_ok", True)))
+                        if not pto_res.get("rolling_pto_feasible", True):
+                            if rh_op_ok:
+                                st.info("Rolling-Horizon Cost-Aware PTO is Operationally Feasible on actual demand (`warehouse_ok`, `fill_rate_ok`, and all active supply/budget/pack constraints satisfied); only the end-of-horizon safety target (`end_inv_ok`) was missed due to final-week forecast error.")
+                            else:
+                                st.warning(f"Rolling-Horizon Cost-Aware PTO violated realized constraints on actual demand: {', '.join(k for k in all_feas_keys if not pto_rh.get(k, True))}.")
                     if pto_res.get("rh_failed_weeks"):
                         rh_fail_hint = " Consider uploading a matching Supply Chain JSON (and disabling scaling) or using Live Warehouse Capacity Buffer (10%)." if scale_to_base else ""
                         fb_wks = pto_res.get("rh_fallback_weeks", [])
@@ -839,6 +847,8 @@ def main() -> None:
                         max_g = pto_res.get("rh_max_weekly_achieved_gap")
                         gap_txt = f"{max_g * 100:.3f}%" if max_g is not None else "N/A"
                         st.caption(f"Rolling-Horizon solver SLA: max weekly solve time = {max_t:.3f}s, max achieved MIP gap = {gap_txt}.")
+                        if pto_rh is not None:
+                            st.caption(f"Rolling-Horizon Feasibility Breakdown: Operational = {'Pass' if rh_op_ok else 'Fail'} | Warehouse = {'Pass' if rh_wh_ok else 'Fail'} | End-of-Horizon Safety = {'Pass' if rh_end_ok else 'Fail'}.")
                     pto_sav = pto_res["savings_vs_baseline"]
                     if pto_rh is not None:
                         rh_sav = pto_res["rolling_savings_vs_baseline"]
@@ -861,7 +871,7 @@ def main() -> None:
                     if pto_rh is not None:
                         strategy_rows.append(("Rolling-Horizon Cost-Aware PTO (Re-Opt -> Actual)", pto_rh))
                     strategy_rows.append(("Perfect Foresight Oracle (Actual -> MILP)", pto_oracle))
-                    strat_summary_rows = [{"Strategy": lbl, f"Total Cost ({curr})": round(r["total_cost"], 2), f"Purchase ({curr})": round(r["purchase_cost"], 2), f"Fixed Order ({curr})": round(r["fixed_order_cost"], 2), f"Holding ({curr})": round(r["holding_cost"], 2), f"Backorder + SS Penalty ({curr})": round(r["backorder_cost"] + r["safety_stock_penalty"], 2), "On-Time Fill Rate (FIFO, %)": round(r["fill_rate"] * 100.0, 2), "Orders": r["total_orders"], "Feasible (Actual)": "Yes" if is_plan_feasible(r) else "No"} for lbl, r in strategy_rows]
+                    strat_summary_rows = [{"Strategy": lbl, f"Total Cost ({curr})": round(r["total_cost"], 2), f"Purchase ({curr})": round(r["purchase_cost"], 2), f"Fixed Order ({curr})": round(r["fixed_order_cost"], 2), f"Holding ({curr})": round(r["holding_cost"], 2), f"Backorder + SS Penalty ({curr})": round(r["backorder_cost"] + r["safety_stock_penalty"], 2), "On-Time Fill Rate (FIFO, %)": round(r["fill_rate"] * 100.0, 2), "Orders": r["total_orders"], "Feasible (Actual)": "Yes" if is_plan_feasible(r) else "No", "Operational Feasible": "Yes" if is_operational_feasible(r) else "No", "Warehouse OK": "Yes" if r.get("warehouse_ok", True) else "No", "End-Inv OK": "Yes" if r.get("end_inv_ok", True) else "No"} for lbl, r in strategy_rows]
                     _df(strat_summary_rows)
                     if "disaggregated_orders_df" in pto_res:
                         st.subheader("Actionable SKU-Level PO Schedule (Rolling-Horizon)")
