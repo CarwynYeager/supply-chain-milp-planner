@@ -26,7 +26,7 @@ def _from_json(obj):
     return [_from_json(v) for v in obj] if isinstance(obj, list) else obj
 
 
-def _apply_policy(data: dict, joint_rep: bool, end_safety: bool, pack_size: float | None, weekly_budget: float, peak_receipt_cap: bool = False, integer_orders: bool = False, w_max: float | None = None, total_budget: float = 0.0) -> dict:
+def _apply_policy(data: dict, joint_rep: bool, end_safety: bool, pack_size: float | None, weekly_budget: float, peak_receipt_cap: bool = False, integer_orders: bool = False, w_max: float | None = None, total_budget: float = 0.0, cash_outflow_budget: float = 0.0, max_supplier_share: float | None = None) -> dict:
     ps_override = None if pack_size is None else (float(pack_size) if pack_size > 0 else 0.0)
     return mutate_scenario(
         data,
@@ -35,6 +35,8 @@ def _apply_policy(data: dict, joint_rep: bool, end_safety: bool, pack_size: floa
         end_of_horizon_safety=bool(end_safety),
         weekly_budget=float(weekly_budget) if weekly_budget > 0 else 0.0,
         total_budget=float(total_budget) if total_budget > 0 else 0.0,
+        cash_outflow_budget=float(cash_outflow_budget) if cash_outflow_budget > 0 else 0.0,
+        max_supplier_share=float(max_supplier_share) if max_supplier_share is not None else None,
         pack_size_override=ps_override,
         enforce_peak_receipt_cap=bool(peak_receipt_cap),
         integer_orders=bool(integer_orders) if (integer_orders or "integer_orders" in data) else None,
@@ -292,3 +294,34 @@ def get_low_fill_rate_warning(fill_rate: float, end_of_horizon_safety: bool, thr
         f"Low {context} On-Time Fill Rate ({pct:.1f}% < {thr_pct:.0f}%): "
         "check supplier capacity, warehouse cap, or increase backorder_penalty if higher service is required."
     )
+
+
+def build_scenario_diff_rows(snap_a: dict, snap_b: dict, curr: str = "USD", vol_u: str = "m3") -> list[dict]:
+    metrics = [
+        (f"Total Cost ({curr})", "total_cost", 1.0, 2),
+        (f"Purchase Cost ({curr})", "purchase_cost", 1.0, 2),
+        (f"Fixed Order Cost ({curr})", "fixed_order_cost", 1.0, 2),
+        (f"Holding Cost ({curr})", "holding_cost", 1.0, 2),
+        (f"Backorder Penalty ({curr})", "backorder_cost", 1.0, 2),
+        ("On-Time Fill Rate (FIFO, %)", "fill_rate", 100.0, 2),
+        ("Total Orders Placed", "total_orders", 1.0, 0),
+        (f"Peak Warehouse Usage ({vol_u})", "peak_warehouse", 1.0, 2),
+        (f"Avg. Working Capital Tied Up ({curr})", "avg_working_capital", 1.0, 2),
+        ("Cash Conversion Cycle Proxy (days)", "ccc_proxy_days", 1.0, 2),
+    ]
+    rows: list[dict] = []
+    for label, key, scale, prec in metrics:
+        va = float(snap_a.get(key, 0.0)) * scale
+        vb = float(snap_b.get(key, 0.0)) * scale
+        diff = vb - va
+        pct = round((diff / abs(va)) * 100.0, 2) if abs(va) > 1e-9 else None
+        rows.append(
+            {
+                "Metric": label,
+                "Snapshot A": int(round(va)) if prec == 0 else round(va, prec),
+                "Current B": int(round(vb)) if prec == 0 else round(vb, prec),
+                "Diff (B - A)": int(round(diff)) if prec == 0 else round(diff, prec),
+                "Diff (%)": pct,
+            }
+        )
+    return rows

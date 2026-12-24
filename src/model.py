@@ -49,9 +49,11 @@ def validate_sc_data(data: dict, min_horizon: int = 2, allow_init_over_capacity:
     for opt_b in ("joint_replenishment", "end_of_horizon_safety", "enforce_peak_receipt_cap", "integer_orders"):
         if opt_b in data and data[opt_b] is not None and not isinstance(data[opt_b], bool):
             return False, f"'{opt_b}' must be a boolean."
-    for opt_pos in ("weekly_budget", "total_budget"):
+    for opt_pos in ("weekly_budget", "total_budget", "cash_outflow_budget"):
         if opt_pos in data and data[opt_pos] is not None and (not _is_num(data[opt_pos]) or float(data[opt_pos]) <= 0):
             return False, f"'{opt_pos}' must be a positive number."
+    if "max_supplier_share" in data and data["max_supplier_share"] is not None and (not _is_num(data["max_supplier_share"]) or not (0.0 < float(data["max_supplier_share"]) <= 1.0)):
+        return False, "'max_supplier_share' must be in (0.0, 1.0]."
     if "min_fill_rate" in data and data["min_fill_rate"] is not None and (not _is_num(data["min_fill_rate"]) or not (0.0 <= float(data["min_fill_rate"]) <= 1.0)):
         return False, "'min_fill_rate' must be between 0.0 and 1.0."
     horizon, w_cap, suppliers, skus = int(data["horizon"]), float(data["warehouse_capacity"]), data["suppliers"], data["skus"]
@@ -96,6 +98,28 @@ def validate_sc_data(data: dict, min_horizon: int = 2, allow_init_over_capacity:
         init_vol += float(sku["volume"]) * float(sku["initial_inventory"])
     if not allow_init_over_capacity and init_vol > w_cap + 1e-6:
         return False, f"Initial inventory volume ({init_vol:.2f}) exceeds warehouse_capacity ({w_cap:.2f})."
+    if "po_overrides" in data and data["po_overrides"] is not None:
+        overrides = data["po_overrides"]
+        if not isinstance(overrides, list):
+            return False, "'po_overrides' must be a list."
+        seen_ov: set[tuple[str, str, int, str]] = set()
+        for ov in overrides:
+            if not isinstance(ov, dict) or any(k not in ov for k in ("supplier_id", "sku_id", "week", "mode", "qty")):
+                return False, "Each po_override must contain supplier_id, sku_id, week, mode, and qty."
+            sid, kid = str(ov["supplier_id"]).strip(), str(ov["sku_id"]).strip()
+            if sid not in sup_ids or kid not in sku_ids:
+                return False, f"po_override references unknown supplier '{sid}' or SKU '{kid}'."
+            if not _is_int(ov["week"]) or not (1 <= int(ov["week"]) <= horizon):
+                return False, f"po_override week must be an integer in 1..{horizon}."
+            mode = str(ov["mode"]).strip()
+            if mode not in ("exact", "min", "max"):
+                return False, f"po_override mode must be 'exact', 'min', or 'max', got '{mode}'."
+            if not _is_num(ov["qty"]) or float(ov["qty"]) < 0.0:
+                return False, "po_override qty must be a finite number >= 0."
+            ov_key = (sid, kid, int(ov["week"]), mode)
+            if ov_key in seen_ov:
+                return False, f"Duplicate po_override entry for {ov_key}."
+            seen_ov.add(ov_key)
     return True, ""
 
 
@@ -107,6 +131,12 @@ def extract_arrays(data: dict) -> dict:
         if it := sku.get("in_transit", []):
             m = min(len(it), T)
             in_transit[i, :m] = np.asarray(it[:m], dtype=float)
+    sup_idx_map = {str(s["id"]).strip(): s_idx for s_idx, s in enumerate(suppliers)}
+    sku_idx_map = {str(k["id"]).strip(): i_idx for i_idx, k in enumerate(skus)}
+    po_overrides: list[tuple[int, int, int, str, float, str, str]] = []
+    for ov in (data.get("po_overrides") or []):
+        sid, kid = str(ov["supplier_id"]).strip(), str(ov["sku_id"]).strip()
+        po_overrides.append((sup_idx_map[sid], sku_idx_map[kid], int(ov["week"]) - 1, str(ov["mode"]).strip(), float(ov["qty"]), sid, kid))
     return {
         "S": S, "N": N, "T": T, "w_max": float(data["warehouse_capacity"]),
         "joint_replenishment": bool(data.get("joint_replenishment", False)),
@@ -115,7 +145,10 @@ def extract_arrays(data: dict) -> dict:
         "integer_orders": bool(data.get("integer_orders", False)),
         "weekly_budget": None if data.get("weekly_budget") is None else float(data["weekly_budget"]),
         "total_budget": None if data.get("total_budget") is None else float(data["total_budget"]),
+        "cash_outflow_budget": None if data.get("cash_outflow_budget") is None else float(data["cash_outflow_budget"]),
+        "max_supplier_share": None if data.get("max_supplier_share") is None else float(data["max_supplier_share"]),
         "min_fill_rate": None if data.get("min_fill_rate") is None else float(data["min_fill_rate"]),
+        "po_overrides": po_overrides,
         "leads": [int(s["lead_time"]) for s in suppliers],
         "p_mults": np.array([float(s["price_multiplier"]) for s in suppliers]),
         "k_costs": np.array([float(s["fixed_order_cost"]) for s in suppliers]),
@@ -170,6 +203,9 @@ def is_plan_feasible(plan: dict) -> bool:
         and plan.get("moq_ok", False)
         and plan.get("end_inv_ok", False)
         and plan.get("budget_ok", False)
+        and plan.get("cash_outflow_ok", True)
+        and plan.get("supplier_share_ok", True)
+        and plan.get("overrides_ok", True)
         and plan.get("pack_ok", False)
         and plan.get("fill_rate_ok", True)
     )
@@ -274,6 +310,29 @@ def evaluate_plan(data: dict, q: np.ndarray, arrays: dict | None = None) -> dict
     end_inv_ok = bool((not a["end_of_horizon_safety"]) or np.all(inv[:, -1] >= a["safeties"] - 1e-6))
     peak_receipt_ok = bool((not a["enforce_peak_receipt_cap"]) or all(u <= w_max + 1e-6 for u in midweek_receipt_vol))
     budget_ok = bool((a["weekly_budget"] is None or all(sp <= a["weekly_budget"] + 1e-4 for sp in weekly_spend)) and (a["total_budget"] is None or (pc + fc) <= a["total_budget"] + 1e-4))
+    cash_outflow_ok = bool(a["cash_outflow_budget"] is None or all(float(co) <= a["cash_outflow_budget"] + 1e-4 for co in weekly_cash_outflow))
+    tot_sup_vol = float(np.sum(sup_used_tot))
+    supplier_volume_shares = {
+        data["suppliers"][s]["id"]: (float(sup_used_tot[s] / tot_sup_vol) if tot_sup_vol > 1e-9 else 0.0)
+        for s in range(S)
+    }
+    supplier_share_ok = bool(
+        a["max_supplier_share"] is None
+        or tot_sup_vol <= 1e-9
+        or all(sh <= a["max_supplier_share"] + 1e-5 for sh in supplier_volume_shares.values())
+    )
+    overrides_ok = True
+    for s_idx, i_idx, t_idx, ov_mode, ov_qty, _, _ in a["po_overrides"]:
+        q_val = float(q_eff[s_idx, i_idx, t_idx])
+        if ov_mode == "exact" and abs(q_val - ov_qty) > 1e-4:
+            overrides_ok = False
+            break
+        if ov_mode == "min" and q_val < ov_qty - 1e-4:
+            overrides_ok = False
+            break
+        if ov_mode == "max" and q_val > ov_qty + 1e-4:
+            overrides_ok = False
+            break
     fill_rate_ok = bool(a["min_fill_rate"] is None or fill >= a["min_fill_rate"] - 1e-6)
     pack_ok = bool(all(np.all((q_eff[:, i, :] <= order_eps) | (np.abs(q_eff[:, i, :] / ps - np.round(q_eff[:, i, :] / ps)) <= 1e-4)) for i, ps in enumerate(a["pack_sizes"]) if ps > 0.0))
     if a["integer_orders"]:
@@ -290,6 +349,7 @@ def evaluate_plan(data: dict, q: np.ndarray, arrays: dict | None = None) -> dict
         "weekly_cash_outflow": weekly_cash_outflow.tolist(), "post_horizon_payables": float(post_horizon_payables),
         "total_orders": int(np.sum(delta)), "total_po_shipments": int(np.sum(z)) if z is not None else int(np.sum(delta)),
         "orders_per_supplier": {data["suppliers"][s]["id"]: int(np.sum(delta[s])) for s in range(S)},
+        "supplier_volume_shares": supplier_volume_shares,
         "fill_rate": float(fill), "cumulative_fill_rate": float(cumulative_fill_rate), "value_fill_rate": float(value_fill_rate),
         "sku_fill_rates": sku_fill_rates, "sku_stockout_weeks": sku_stockout_weeks,
         "supplier_capacity_util": supplier_capacity_util, "supplier_weekly_util": supplier_weekly_util,
@@ -297,7 +357,9 @@ def evaluate_plan(data: dict, q: np.ndarray, arrays: dict | None = None) -> dict
         "warehouse_ok": all(u <= w_max + 1e-6 for u in wh_u), "peak_receipt_ok": peak_receipt_ok,
         "supplier_cap_ok": bool(np.all(sup_u <= a["caps"] + 1e-6)),
         "moq_ok": bool(np.all((q_eff <= order_eps) | (q_eff >= moq_mat[:, :, None] - 1e-6))),
-        "end_inv_ok": end_inv_ok, "budget_ok": budget_ok, "pack_ok": pack_ok, "fill_rate_ok": fill_rate_ok,
+        "end_inv_ok": end_inv_ok, "budget_ok": budget_ok, "cash_outflow_ok": cash_outflow_ok,
+        "supplier_share_ok": supplier_share_ok, "overrides_ok": overrides_ok,
+        "pack_ok": pack_ok, "fill_rate_ok": fill_rate_ok,
     }
 
 
@@ -378,7 +440,7 @@ def _round_q_to_pack_steps(
         m = evaluate_plan(data, q, arrays=a)
         for _ in range(max(N * T * 2, 32)):
             wh_bad = (not allow_warehouse_slack) and ((not m["warehouse_ok"]) or (a["enforce_peak_receipt_cap"] and not m["peak_receipt_ok"]))
-            bud_bad = not m["budget_ok"]
+            bud_bad = (not m["budget_ok"]) or (not m.get("cash_outflow_ok", True))
             if not wh_bad and not bud_bad:
                 break
             changed = False
@@ -411,14 +473,25 @@ def _round_q_to_pack_steps(
                         changed = True
             elif bud_bad:
                 wb = a["weekly_budget"]
+                cob = a["cash_outflow_budget"]
                 bad_w = [t for t, sp in enumerate(m["weekly_spend"]) if wb is not None and sp > wb + 1e-4]
-                cands = [
-                    (s_idx, i, t)
-                    for s_idx in range(S)
-                    for i in range(N)
-                    for t in (bad_w if bad_w else range(T))
-                    if q[s_idx, i, t] > 1e-9
-                ]
+                if not bad_w and cob is not None:
+                    bad_pay = {p for p, co in enumerate(m["weekly_cash_outflow"]) if co > cob + 1e-4}
+                    cands = [
+                        (s_idx, i, t)
+                        for s_idx in range(S)
+                        for i in range(N)
+                        for t in range(T)
+                        if q[s_idx, i, t] > 1e-9 and (t + int(round(float(a["payment_terms"][s_idx]) / 7.0))) in bad_pay
+                    ]
+                else:
+                    cands = [
+                        (s_idx, i, t)
+                        for s_idx in range(S)
+                        for i in range(N)
+                        for t in (bad_w if bad_w else range(T))
+                        if q[s_idx, i, t] > 1e-9
+                    ]
                 if cands:
                     s_p, i_p, t_p = max(
                         cands,
@@ -461,7 +534,7 @@ def _round_q_to_pack_steps(
                         q_try[s_idx, i_need, t] = cur + inc
                         m_try = evaluate_plan(data, q_try, arrays=a)
                         wh_ok = allow_warehouse_slack or (m_try["warehouse_ok"] and m_try["peak_receipt_ok"])
-                        if wh_ok and m_try["budget_ok"]:
+                        if wh_ok and m_try["budget_ok"] and m_try.get("cash_outflow_ok", True) and m_try.get("supplier_share_ok", True) and m_try.get("overrides_ok", True):
                             q, m = q_try, m_try
                             added = True
                             break
@@ -470,7 +543,7 @@ def _round_q_to_pack_steps(
                 if not added:
                     break
 
-        feasible_ok = (m["supplier_cap_ok"] and m["moq_ok"] and m["end_inv_ok"] and m["budget_ok"] and m["pack_ok"] and m["fill_rate_ok"]) if allow_warehouse_slack else is_plan_feasible(m)
+        feasible_ok = (m["supplier_cap_ok"] and m["moq_ok"] and m["end_inv_ok"] and m["budget_ok"] and m.get("cash_outflow_ok", True) and m.get("supplier_share_ok", True) and m.get("overrides_ok", True) and m["pack_ok"] and m["fill_rate_ok"]) if allow_warehouse_slack else is_plan_feasible(m)
         if feasible_ok and (best_cand is None or float(m["total_cost"]) < float(best_cand[1]["total_cost"])):
             best_cand = (q, m)
     return best_cand
@@ -526,6 +599,13 @@ def _solve_milp_core(
                 c[iz] = a["k_costs"][s]
                 ub[iz] = 0.0 if t + lead >= T else 1.0
 
+    ov_req_max: dict[tuple[int, int, int], float] = {}
+    for s_ov, i_ov, t_ov, ov_mode, ov_qty, sid, kid in a["po_overrides"]:
+        if ov_mode in ("exact", "min") and ov_qty > 1e-9:
+            if t_ov + a["leads"][s_ov] >= T:
+                return _fail(-1, f"PO override for {sid} / {kid} at Wk {t_ov + 1} arrives past horizon (lead time {a['leads'][s_ov]}).", time.perf_counter() - t0)
+            ov_req_max[(s_ov, i_ov, t_ov)] = max(ov_req_max.get((s_ov, i_ov, t_ov), 0.0), ov_qty)
+
     for s, lead in enumerate(a["leads"]):
         for i in range(N):
             uc, moq = a["base_costs"][i] * a["p_mults"][s], a["base_moqs"][i] * a["moq_mults"][s]
@@ -542,7 +622,7 @@ def _solve_milp_core(
                 else:
                     cap_t = a["caps"][s, t]
                     net_req = max(0.0, float(np.max(cum_deficit[arr:])))
-                    raw_m = max(net_req, float(np.sum(a["demands"][i, arr:]) + a["safeties"][i] + a["init_bo"][i]), moq)
+                    raw_m = max(net_req, float(np.sum(a["demands"][i, arr:]) + a["safeties"][i] + a["init_bo"][i]), moq, ov_req_max.get((s, i, t), 0.0))
                     if ps > 0.0:
                         raw_m = float(np.ceil(raw_m / step_i - 1e-9) * step_i) if raw_m > 0.0 else 0.0
                         max_cap = float(np.floor(cap_t / step_i + 1e-9) * step_i)
@@ -640,6 +720,64 @@ def _solve_milp_core(
         if a["total_budget"] is not None:
             add(all_cols, all_vals, -np.inf, float(a["total_budget"]))
 
+    if a["cash_outflow_budget"] is not None:
+        pay_cols: list[list[int]] = [[] for _ in range(T)]
+        pay_vals: list[list[float]] = [[] for _ in range(T)]
+        for s in range(S):
+            lag_wks = int(round(float(a["payment_terms"][s]) / 7.0))
+            for t in range(T):
+                p = t + lag_wks
+                if not (0 <= p < T):
+                    continue
+                if joint_rep:
+                    pay_cols[p].append(off_z + s * T + t)
+                    pay_vals[p].append(float(a["k_costs"][s]))
+                for i in range(N):
+                    pay_cols[p].append((s * N + i) * T + t)
+                    pay_vals[p].append(float(a["base_costs"][i] * a["p_mults"][s] * steps[i]))
+                    pay_cols[p].append(off_d + (s * N + i) * T + t)
+                    pay_vals[p].append(float(a["line_costs"][s] if joint_rep else a["k_costs"][s]))
+        for p in range(T):
+            if pay_cols[p]:
+                add(pay_cols[p], pay_vals[p], -np.inf, float(a["cash_outflow_budget"]))
+
+    if a["max_supplier_share"] is not None and float(a["max_supplier_share"]) < 1.0 - 1e-9:
+        alpha = float(a["max_supplier_share"])
+        for s_target in range(S):
+            sh_cols, sh_vals = [], []
+            for s in range(S):
+                coeff = (1.0 - alpha) if s == s_target else -alpha
+                for i in range(N):
+                    v_coef = coeff * float(steps[i])
+                    for t in range(T):
+                        sh_cols.append((s * N + i) * T + t)
+                        sh_vals.append(v_coef)
+            add(sh_cols, sh_vals, -np.inf, 0.0)
+
+    for s_ov, i_ov, t_ov, ov_mode, ov_qty, _, _ in a["po_overrides"]:
+        ix_ov = (s_ov * N + i_ov) * T + t_ov
+        id_ov = off_d + ix_ov
+        step_ov = float(steps[i_ov])
+        if ov_mode == "exact":
+            if ov_qty <= 1e-9:
+                ub[ix_ov] = ub[id_ov] = 0.0
+            else:
+                add([ix_ov], [step_ov], ov_qty, ov_qty)
+                lb[id_ov] = 1.0
+                if joint_rep:
+                    lb[off_z + s_ov * T + t_ov] = 1.0
+        elif ov_mode == "min":
+            if ov_qty > 1e-9:
+                add([ix_ov], [step_ov], ov_qty, np.inf)
+                lb[id_ov] = 1.0
+                if joint_rep:
+                    lb[off_z + s_ov * T + t_ov] = 1.0
+        elif ov_mode == "max":
+            if ov_qty <= 1e-9:
+                ub[ix_ov] = ub[id_ov] = 0.0
+            else:
+                add([ix_ov], [step_ov], -np.inf, ov_qty)
+
     if a["min_fill_rate"] is not None:
         tot_dem = float(np.sum(a["demands"]))
         if tot_dem > 1e-9:
@@ -693,7 +831,7 @@ def _solve_milp_core(
 
     order_eps = _order_eps(q_raw, a["moq_mults"][:, None] * a["base_moqs"][None, :])
     m = evaluate_plan(data, np.where((d_raw > 0.5) & (q_raw > order_eps), q_raw, 0.0), arrays=a)
-    feasible_ok = (m["supplier_cap_ok"] and m["moq_ok"] and m["end_inv_ok"] and m["budget_ok"] and m["pack_ok"] and m["fill_rate_ok"]) if allow_warehouse_slack else is_plan_feasible(m)
+    feasible_ok = (m["supplier_cap_ok"] and m["moq_ok"] and m["end_inv_ok"] and m["budget_ok"] and m.get("cash_outflow_ok", True) and m.get("supplier_share_ok", True) and m.get("overrides_ok", True) and m["pack_ok"] and m["fill_rate_ok"]) if allow_warehouse_slack else is_plan_feasible(m)
     if not feasible_ok:
         return _fail(int(res.status), f"Solution violated operational constraints: {res.message}", dt)
     if dual_bound is not None and np.isfinite(float(dual_bound)) and np.isfinite(float(res.fun)):
@@ -775,6 +913,9 @@ def diagnose_infeasibility(data: dict, mip_rel_gap: float = 1e-2, time_limit: fl
     for kind, key_name, off_val in (
         ("weekly_budget", "weekly_budget", None),
         ("total_budget", "total_budget", None),
+        ("cash_outflow_budget", "cash_outflow_budget", None),
+        ("max_supplier_share", "max_supplier_share", None),
+        ("po_overrides", "po_overrides", None),
         ("end_safety", "end_of_horizon_safety", False),
         ("peak_receipt", "enforce_peak_receipt_cap", False),
     ):
@@ -818,6 +959,17 @@ def diagnose_infeasibility(data: dict, mip_rel_gap: float = 1e-2, time_limit: fl
             tot_sp = float(rel_res.get("purchase_cost", 0.0) + rel_res.get("fixed_order_cost", 0.0))
             tb = float(data["total_budget"])
             bottlenecks.append(f"total_budget ({tb:,.2f}) is too tight (relaxed spend {tot_sp:,.2f}, shortfall ~{max(0.0, tot_sp - tb):,.2f})")
+        elif kind == "cash_outflow_budget":
+            peak_co = float(max(rel_res.get("weekly_cash_outflow", [0.0])))
+            cob = float(data["cash_outflow_budget"])
+            bottlenecks.append(f"cash_outflow_budget ({cob:,.2f}) is too tight (relaxed peak lagged cash outflow {peak_co:,.2f}, shortfall ~{max(0.0, peak_co - cob):,.2f})")
+        elif kind == "max_supplier_share":
+            sh_map = rel_res.get("supplier_volume_shares", {})
+            peak_sh = max(sh_map.values()) if sh_map else 0.0
+            mss = float(data["max_supplier_share"])
+            bottlenecks.append(f"max_supplier_share ({mss * 100:.1f}%) is too tight (relaxed max share {peak_sh * 100:.1f}%)")
+        elif kind == "po_overrides":
+            bottlenecks.append("po_overrides conflict with capacity, MOQ, warehouse, or budget limits")
         elif kind == "end_safety":
             bottlenecks.append("end_of_horizon_safety cannot be satisfied within horizon/lead-time/capacity limits")
         elif kind == "peak_receipt":
@@ -863,3 +1015,23 @@ def audit_economic_parameters(data: dict) -> list[str]:
             "MILP may draw ending inventory down to 0."
         )
     return warnings
+
+
+def compute_override_impact(base_opt: dict, override_opt: dict) -> dict:
+    base_cost = float(base_opt["total_cost"])
+    ov_cost = float(override_opt["total_cost"])
+    diff = ov_cost - base_cost
+    pct = (diff / base_cost * 100.0) if base_cost > 1e-12 else 0.0
+    return {
+        "cost_of_override": diff,
+        "cost_of_override_pct": pct,
+        "purchase_diff": float(override_opt["purchase_cost"]) - float(base_opt["purchase_cost"]),
+        "fixed_diff": float(override_opt["fixed_order_cost"]) - float(base_opt["fixed_order_cost"]),
+        "holding_diff": float(override_opt["holding_cost"]) - float(base_opt["holding_cost"]),
+        "backorder_diff": float(override_opt["backorder_cost"]) - float(base_opt["backorder_cost"]),
+        "safety_diff": float(override_opt["safety_stock_penalty"]) - float(base_opt["safety_stock_penalty"]),
+        "orders_diff": int(override_opt["total_orders"]) - int(base_opt["total_orders"]),
+        "fill_rate_diff_pp": (float(override_opt["fill_rate"]) - float(base_opt["fill_rate"])) * 100.0,
+        "peak_wh_diff": float(override_opt["peak_warehouse"]) - float(base_opt["peak_warehouse"]),
+        "working_capital_diff": float(override_opt["avg_working_capital"]) - float(base_opt["avg_working_capital"]),
+    }

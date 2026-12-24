@@ -1,4 +1,5 @@
 import copy
+import math
 import os
 from concurrent.futures import ProcessPoolExecutor
 
@@ -6,7 +7,7 @@ from src.baseline import solve_heuristic_baseline
 from src.model import load_sc_data, solve_milp
 
 
-def mutate_scenario(data: dict, disruption_factor: float = 1.0, supplier_id: str | None = "SUP-1", start_week: int = 4, num_weeks: int = 3, surge_factor: float = 1.0, peak_weeks: tuple[int, ...] = (8, 9, 10, 11), w_max: float | None = None, safety_mult: float = 1.0, fixed_cost_mult: float = 1.0, joint_replenishment: bool | None = None, end_of_horizon_safety: bool | None = None, weekly_budget: float | None = None, total_budget: float | None = None, pack_size_override: float | None = None, enforce_peak_receipt_cap: bool | None = None, integer_orders: bool | None = None) -> dict:
+def mutate_scenario(data: dict, disruption_factor: float = 1.0, supplier_id: str | None = "SUP-1", start_week: int = 4, num_weeks: int = 3, surge_factor: float = 1.0, peak_weeks: tuple[int, ...] = (8, 9, 10, 11), w_max: float | None = None, safety_mult: float = 1.0, fixed_cost_mult: float = 1.0, joint_replenishment: bool | None = None, end_of_horizon_safety: bool | None = None, weekly_budget: float | None = None, total_budget: float | None = None, pack_size_override: float | None = None, enforce_peak_receipt_cap: bool | None = None, integer_orders: bool | None = None, cash_outflow_budget: float | None = None, max_supplier_share: float | None = None) -> dict:
     m = copy.deepcopy(data)
     if w_max is not None:
         m["warehouse_capacity"] = float(w_max)
@@ -22,6 +23,10 @@ def mutate_scenario(data: dict, disruption_factor: float = 1.0, supplier_id: str
         m["weekly_budget"] = float(weekly_budget) if weekly_budget > 0 else None
     if total_budget is not None:
         m["total_budget"] = float(total_budget) if total_budget > 0 else None
+    if cash_outflow_budget is not None:
+        m["cash_outflow_budget"] = float(cash_outflow_budget) if cash_outflow_budget > 0 else None
+    if max_supplier_share is not None:
+        m["max_supplier_share"] = float(max_supplier_share) if max_supplier_share < 1.0 - 1e-9 else None
     for sup in m["suppliers"]:
         if abs(fixed_cost_mult - 1.0) > 1e-9:
             sup["fixed_order_cost"] = round(float(sup["fixed_order_cost"]) * float(fixed_cost_mult), 2)
@@ -107,6 +112,69 @@ def run_stress_suite(data: dict, mip_rel_gap: float = 1e-3, primary_supplier: st
     extra_scales = [s for s in scales if s != 1.0]
     mo_map = {1.0: tr_map[1.0], **dict(zip(extra_scales, res[2 + len(mults) :]))}
     return {"disruption": dis, "surge": sur, "tradeoff": [_tradeoff_row(m, tr_map[m]) for m in mults], "monotonicity": _mono_result(mo_map, scales, 0.5, 2.0)}
+
+
+def _solve_pareto_point(args: tuple[dict, float, float, float]) -> dict:
+    sc_data, target, mip_rel_gap, time_limit = args
+    res = solve_milp(sc_data, mip_rel_gap=mip_rel_gap, time_limit=time_limit, use_cache=False)
+    ok = bool(res.get("success"))
+    return {
+        "min_fill_rate_target": float(target),
+        "success": ok,
+        "optimal": bool(res.get("optimal", False)),
+        "total_cost": float(res["total_cost"]) if ok else None,
+        "fill_rate": float(res["fill_rate"]) if ok else None,
+        "total_orders": int(res["total_orders"]) if ok else None,
+        "peak_warehouse": float(res["peak_warehouse"]) if ok else None,
+        "avg_working_capital": float(res["avg_working_capital"]) if ok else None,
+    }
+
+
+def _select_pareto_knee(points: list[dict]) -> int | None:
+    feas = [(idx, pt) for idx, pt in enumerate(points) if pt.get("success") and pt.get("fill_rate") is not None and pt.get("total_cost") is not None]
+    if not feas:
+        return None
+    if len(feas) <= 2:
+        return feas[0][0]
+    feas_sorted = sorted(feas, key=lambda x: (float(x[1]["fill_rate"]), float(x[1]["total_cost"])))
+    fr_vals = [float(x[1]["fill_rate"]) for x in feas_sorted]
+    cost_vals = [float(x[1]["total_cost"]) for x in feas_sorted]
+    fr_span = max(fr_vals) - min(fr_vals)
+    cost_span = max(cost_vals) - min(cost_vals)
+    if fr_span <= 1e-9 or cost_span <= 1e-9:
+        return feas_sorted[0][0]
+    x0, y0 = (fr_vals[0] - min(fr_vals)) / fr_span, (cost_vals[0] - min(cost_vals)) / cost_span
+    x1, y1 = (fr_vals[-1] - min(fr_vals)) / fr_span, (cost_vals[-1] - min(cost_vals)) / cost_span
+    dx, dy = x1 - x0, y1 - y0
+    denom = math.hypot(dx, dy)
+    if denom <= 1e-12:
+        return feas_sorted[0][0]
+    best_dist = 0.0
+    knee_index = feas_sorted[0][0]
+    for idx, pt in feas_sorted:
+        xn = (float(pt["fill_rate"]) - min(fr_vals)) / fr_span
+        yn = (float(pt["total_cost"]) - min(cost_vals)) / cost_span
+        signed = (dy * xn - dx * yn + x1 * y0 - y1 * x0) / denom
+        if signed > best_dist + 1e-12:
+            best_dist = signed
+            knee_index = idx
+    return knee_index
+
+
+def run_fill_rate_pareto(data: dict, targets: list[float] | None = None, mip_rel_gap: float = 1e-3, time_limit: float = 15.0) -> dict:
+    t_list = [0.85, 0.90, 0.95, 0.98, 0.995, 1.00] if targets is None else [float(t) for t in targets]
+    tasks = []
+    for t in t_list:
+        m = copy.deepcopy(data)
+        m["min_fill_rate"] = float(t)
+        tasks.append((m, float(t), float(mip_rel_gap), float(time_limit)))
+    try:
+        with ProcessPoolExecutor(max_workers=min(len(tasks), os.cpu_count() or 2, 4)) as ex:
+            points = list(ex.map(_solve_pareto_point, tasks))
+    except (OSError, PermissionError, RuntimeError):
+        points = [_solve_pareto_point(tk) for tk in tasks]
+
+    return {"points": points, "knee_index": _select_pareto_knee(points)}
 
 
 def main() -> None:

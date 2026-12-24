@@ -13,10 +13,11 @@ from openpyxl import load_workbook
 import pandas as pd
 import pytest
 
-from app import PRESETS, _matches_preset, _no_policy, _parse_json_upload
+from app import PRESETS, _build_scenario_sig, _matches_preset, _no_policy, _parse_json_upload, _resolve_po_override_state
 from src.baseline import solve_heuristic_baseline, solve_silver_meal_baseline
 from src.model import (
     _effective_order_steps,
+    compute_override_impact,
     diagnose_infeasibility,
     evaluate_plan,
     is_plan_feasible,
@@ -42,6 +43,7 @@ from src.predict_optimize import (
     validate_retail_history,
 )
 from src.reporting import (
+    _apply_policy,
     _build_procurement_excel_bytes,
     _build_schedule_rows,
     _build_tab4_excel_bytes,
@@ -51,6 +53,7 @@ from src.reporting import (
 from src.star_schema import STAR_SCHEMA_TABLES, build_star_schema
 from src.stress_test import (
     _run_pair,
+    _select_pareto_knee,
     mutate_scenario,
     run_demand_surge_scenario,
     run_disruption_scenario,
@@ -1565,3 +1568,268 @@ def test_prop_hybrid_pool_precomp_parity_and_no_future_leakage(
         precomp=None,
     )
     assert np.allclose(p_direct, p_pert, atol=1e-9)
+
+
+@settings(max_examples=ex(40), deadline=None)
+@given(
+    json_share=st.one_of(st.none(), st.floats(min_value=0.40, max_value=0.99, allow_nan=False, allow_infinity=False)),
+    use_dual_cap=st.booleans(),
+    slider_share=st.one_of(
+        st.sampled_from([0.40, 0.9999999999, 1.0]),
+        st.floats(min_value=0.40, max_value=1.00, allow_nan=False, allow_infinity=False),
+    ),
+    json_budget=st.sampled_from([None, 9000.0]),
+    ui_budget=st.sampled_from([0.0, 5000.0]),
+)
+def test_prop_apply_policy_max_supplier_share_override_and_disable(
+    json_share: float | None,
+    use_dual_cap: bool,
+    slider_share: float,
+    json_budget: float | None,
+    ui_budget: float,
+) -> None:
+    data = _two_by_two_data(weekly_budget=json_budget, total_budget=json_budget)
+    data["cash_outflow_budget"] = json_budget
+    if json_share is not None:
+        data["max_supplier_share"] = float(json_share)
+
+    ui_share = float(slider_share) if use_dual_cap else 1.0
+    out = _apply_policy(
+        data,
+        joint_rep=False,
+        end_safety=False,
+        pack_size=0.0,
+        weekly_budget=ui_budget,
+        total_budget=ui_budget,
+        cash_outflow_budget=ui_budget,
+        max_supplier_share=ui_share,
+    )
+    if not use_dual_cap or slider_share >= 1.0 - 1e-9:
+        assert out["max_supplier_share"] is None
+    else:
+        assert out["max_supplier_share"] == pytest.approx(float(slider_share), abs=1e-9)
+
+    kept = _apply_policy(data, False, False, 0.0, ui_budget, max_supplier_share=None)
+    assert kept.get("max_supplier_share") == (float(json_share) if json_share is not None else None)
+
+    expected_b = float(ui_budget) if ui_budget > 0 else None
+    assert out["weekly_budget"] == expected_b
+    assert out["total_budget"] == expected_b
+    assert out["cash_outflow_budget"] == expected_b
+
+    assert _no_policy(False, False, 0.0, 0.0, False, False, 0.0, 0.0, 1.0) is True
+    assert _no_policy(False, False, 0.0, 0.0, False, False, 0.0, 0.0, None) is True
+    assert _no_policy(False, False, 0.0, 0.0, False, False, 0.0, 0.0, 0.75) is False
+
+
+@settings(max_examples=ex(10), deadline=None)
+@given(
+    share_lo=st.floats(min_value=0.55, max_value=0.85, allow_nan=False, allow_infinity=False),
+    delta=st.floats(min_value=0.0, max_value=0.35, allow_nan=False, allow_infinity=False),
+)
+def test_prop_dual_sourcing_share_monotonicity_and_feasibility(share_lo: float, delta: float) -> None:
+    s_lo = round(float(share_lo), 4)
+    s_hi = min(1.0, round(s_lo + float(delta), 4))
+    base = _two_by_two_data(horizon=4, w_max=2000.0)
+    base["max_supplier_share"] = 0.50
+
+    sc_lo = _apply_policy(base, False, False, 0.0, 0.0, max_supplier_share=s_lo)
+    sc_hi = _apply_policy(base, False, False, 0.0, 0.0, max_supplier_share=s_hi)
+    sc_off = _apply_policy(base, False, False, 0.0, 0.0, max_supplier_share=1.0)
+    assert sc_off["max_supplier_share"] is None
+
+    res_lo = solve_milp(sc_lo, mip_rel_gap=1e-4, time_limit=15.0, use_cache=False)
+    res_hi = solve_milp(sc_hi, mip_rel_gap=1e-4, time_limit=15.0, use_cache=False)
+    res_off = solve_milp(sc_off, mip_rel_gap=1e-4, time_limit=15.0, use_cache=False)
+
+    if res_lo.get("success"):
+        assert res_hi.get("success") is True
+        assert res_off.get("success") is True
+        ev_lo = evaluate_plan(sc_lo, res_lo["q"])
+        assert is_plan_feasible(ev_lo) is True
+        assert all(sh <= s_lo + 1e-4 for sh in ev_lo["supplier_volume_shares"].values())
+        assert res_off["total_cost"] <= res_hi["total_cost"] + 1e-2
+        assert res_hi["total_cost"] <= res_lo["total_cost"] + 2e-2
+
+
+@settings(max_examples=ex(50), deadline=None)
+@given(
+    raw_pts=st.lists(
+        st.tuples(
+            st.booleans(),
+            st.one_of(st.none(), st.floats(min_value=0.50, max_value=1.00, allow_nan=False, allow_infinity=False)),
+            st.one_of(st.none(), st.floats(min_value=10.0, max_value=10000.0, allow_nan=False, allow_infinity=False)),
+        ),
+        min_size=0,
+        max_size=10,
+    ),
+    fr0=st.floats(min_value=0.50, max_value=0.75, allow_nan=False, allow_infinity=False),
+    fr_gap=st.floats(min_value=0.10, max_value=0.25, allow_nan=False, allow_infinity=False),
+    c0=st.floats(min_value=50.0, max_value=500.0, allow_nan=False, allow_infinity=False),
+    c_gap=st.floats(min_value=50.0, max_value=500.0, allow_nan=False, allow_infinity=False),
+    t_mid=st.floats(min_value=0.15, max_value=0.85, allow_nan=False, allow_infinity=False),
+    eps=st.floats(min_value=0.05, max_value=0.40, allow_nan=False, allow_infinity=False),
+    aff_a=st.floats(min_value=0.5, max_value=5.0, allow_nan=False, allow_infinity=False),
+    aff_b=st.floats(min_value=-100.0, max_value=200.0, allow_nan=False, allow_infinity=False),
+)
+def test_prop_select_pareto_knee_convexity_and_invariance(
+    raw_pts: list[tuple[bool, float | None, float | None]],
+    fr0: float,
+    fr_gap: float,
+    c0: float,
+    c_gap: float,
+    t_mid: float,
+    eps: float,
+    aff_a: float,
+    aff_b: float,
+) -> None:
+    pts = [{"success": ok, "fill_rate": fr, "total_cost": cost} for ok, fr, cost in raw_pts]
+    feas = [(i, p) for i, p in enumerate(pts) if p["success"] and p["fill_rate"] is not None and p["total_cost"] is not None]
+    k = _select_pareto_knee(pts)
+    if not feas:
+        assert k is None
+    else:
+        assert k is not None and 0 <= k < len(pts)
+        assert pts[k]["success"] is True and pts[k]["fill_rate"] is not None and pts[k]["total_cost"] is not None
+        feas_sorted = sorted(feas, key=lambda x: (float(x[1]["fill_rate"]), float(x[1]["total_cost"])))
+        fr_vals = [float(x[1]["fill_rate"]) for x in feas_sorted]
+        cost_vals = [float(x[1]["total_cost"]) for x in feas_sorted]
+        fr_span, cost_span = max(fr_vals) - min(fr_vals), max(cost_vals) - min(cost_vals)
+        if fr_span > 1e-9 and cost_span > 1e-9 and len(feas_sorted) > 2:
+            x0, y0 = (fr_vals[0] - min(fr_vals)) / fr_span, (cost_vals[0] - min(cost_vals)) / cost_span
+            x1, y1 = (fr_vals[-1] - min(fr_vals)) / fr_span, (cost_vals[-1] - min(cost_vals)) / cost_span
+            dx, dy = x1 - x0, y1 - y0
+            denom = math.hypot(dx, dy)
+            if denom > 1e-12:
+                def _signed(pt: dict) -> float:
+                    xn = (float(pt["fill_rate"]) - min(fr_vals)) / fr_span
+                    yn = (float(pt["total_cost"]) - min(cost_vals)) / cost_span
+                    return (dy * xn - dx * yn + x1 * y0 - y1 * x0) / denom
+
+                k_signed = _signed(pts[k])
+                assert k_signed >= -1e-12
+                for _, pt in feas_sorted:
+                    assert k_signed >= _signed(pt) - 1e-11
+                pts_aff = [
+                    {
+                        "success": p["success"],
+                        "fill_rate": p["fill_rate"],
+                        "total_cost": None if p["total_cost"] is None else float(p["total_cost"]) * aff_a + aff_b,
+                    }
+                    for p in pts
+                ]
+                k_aff = _select_pareto_knee(pts_aff)
+                assert k_aff is not None
+                assert _signed(pts[k_aff]) == pytest.approx(k_signed, abs=1e-9)
+
+    fr1, c1 = fr0 + fr_gap, c0 + c_gap
+    fr_mid = fr0 + t_mid * fr_gap
+    c_line = c0 + t_mid * c_gap
+    convex_pts = [
+        {"success": True, "fill_rate": fr0, "total_cost": c0},
+        {"success": True, "fill_rate": fr_mid, "total_cost": c_line - eps * c_gap},
+        {"success": True, "fill_rate": fr1, "total_cost": c1},
+    ]
+    assert _select_pareto_knee(convex_pts) == 1
+    assert _select_pareto_knee(list(reversed(convex_pts))) == 1
+
+    concave_pts = [
+        {"success": True, "fill_rate": fr0, "total_cost": c0},
+        {"success": True, "fill_rate": fr_mid, "total_cost": c_line + eps * c_gap},
+        {"success": True, "fill_rate": fr1, "total_cost": c1},
+    ]
+    assert _select_pareto_knee(concave_pts) == 0
+
+
+_SIG_PARAM_ST = st.tuples(
+    st.sampled_from(["Base Case", "Custom", "Surge"]),
+    st.floats(min_value=0.3, max_value=1.0, allow_nan=False, allow_infinity=False),
+    st.floats(min_value=1.0, max_value=1.5, allow_nan=False, allow_infinity=False),
+    st.floats(min_value=1000.0, max_value=3000.0, allow_nan=False, allow_infinity=False),
+    st.floats(min_value=0.5, max_value=2.0, allow_nan=False, allow_infinity=False),
+    st.floats(min_value=0.5, max_value=2.0, allow_nan=False, allow_infinity=False),
+    st.sampled_from([0.0001, 0.001, 0.005]),
+    st.sampled_from(["default", "custom_hash_a", "custom_hash_b"]),
+    st.sampled_from(["strict_milp", "auto", "relaxed_round"]),
+    st.booleans(),
+    st.booleans(),
+    st.one_of(st.none(), st.sampled_from([0.0, 4.0, 8.0])),
+    st.sampled_from([0.0, 15000.0]),
+    st.booleans(),
+    st.booleans(),
+    st.sampled_from([0.0, 100000.0]),
+    st.sampled_from([0.0, 15000.0]),
+    st.one_of(st.none(), st.sampled_from([0.6, 0.8, 1.0])),
+)
+
+
+@settings(max_examples=ex(45), deadline=None)
+@given(params_a=_SIG_PARAM_ST, params_b=_SIG_PARAM_ST)
+def test_prop_po_override_scenario_sig_invalidation(params_a: tuple, params_b: tuple) -> None:
+    sig_a = _build_scenario_sig(*params_a)
+    sig_b = _build_scenario_sig(*params_b)
+    assert len(sig_a) == 18
+
+    ov_state = {"data": {"ok": True}, "res": {"success": True}, "count": 1, "scenario_sig": sig_a}
+    resolved_same, stale_same = _resolve_po_override_state(ov_state, sig_a)
+    assert resolved_same is ov_state
+    assert stale_same is False
+
+    resolved_other, stale_other = _resolve_po_override_state(ov_state, sig_b)
+    if params_a == params_b:
+        assert resolved_other is ov_state
+        assert stale_other is False
+    else:
+        assert resolved_other is None
+        assert stale_other is True
+
+    assert _resolve_po_override_state({"data": {}, "res": {}}, sig_a) == (None, True)
+    assert _resolve_po_override_state(None, sig_a) == (None, False)
+
+
+@settings(max_examples=ex(10), deadline=None)
+@given(
+    sup_idx=st.integers(min_value=0, max_value=1),
+    sku_idx=st.integers(min_value=0, max_value=1),
+    week_idx=st.integers(min_value=0, max_value=2),
+    mode=st.sampled_from(["exact", "min", "max"]),
+    qty=st.floats(min_value=0.0, max_value=20.0, allow_nan=False, allow_infinity=False),
+)
+def test_prop_po_override_impact_nonnegative_and_exact_diff(
+    sup_idx: int,
+    sku_idx: int,
+    week_idx: int,
+    mode: str,
+    qty: float,
+) -> None:
+    base = _two_by_two_data(horizon=4, w_max=1800.0)
+    base_opt = solve_milp(base, mip_rel_gap=1e-4, time_limit=15.0, use_cache=False)
+    assert base_opt["success"] is True
+
+    ov_data = copy.deepcopy(base)
+    ov_data["po_overrides"] = [
+        {
+            "supplier_id": base["suppliers"][sup_idx]["id"],
+            "sku_id": base["skus"][sku_idx]["id"],
+            "week": int(week_idx + 1),
+            "mode": mode,
+            "qty": round(float(qty), 1),
+        }
+    ]
+    ov_opt = solve_milp(ov_data, mip_rel_gap=1e-4, time_limit=15.0, use_cache=False)
+    if ov_opt.get("success"):
+        imp = compute_override_impact(base_opt, ov_opt)
+        assert imp["cost_of_override"] >= -1e-2
+        sum_diff = (
+            imp["purchase_diff"]
+            + imp["fixed_diff"]
+            + imp["holding_diff"]
+            + imp["backorder_diff"]
+            + imp["safety_diff"]
+        )
+        assert sum_diff == pytest.approx(imp["cost_of_override"], abs=1e-4)
+
+    zero_base = {k: 0.0 for k in ("total_cost", "purchase_cost", "fixed_order_cost", "holding_cost", "backorder_cost", "safety_stock_penalty", "total_orders", "fill_rate", "peak_warehouse", "avg_working_capital")}
+    zero_imp = compute_override_impact(zero_base, ov_opt if ov_opt.get("success") else base_opt)
+    assert math.isfinite(zero_imp["cost_of_override_pct"])
+    assert zero_imp["cost_of_override_pct"] == 0.0

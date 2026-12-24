@@ -1040,3 +1040,143 @@ def test_run_predict_then_optimize_passes_pack_and_buffer_options() -> None:
     assert res["success"] is True
     assert res["rolling_pto_feasible"] is True
     assert res["rh_failed_weeks"] == []
+
+
+def test_consolidate_sku_allocs_preserves_pack_total_and_flags_impossible_shortfall() -> None:
+    from src.predict_optimize import _consolidate_sku_allocs, disaggregate_cluster_orders
+
+    out_exact = _consolidate_sku_allocs([40, 35, 21], [0.45, 0.35, 0.20], [12.0, 12.0, 12.0], [12, 12, 12], 96)
+    assert sum(out_exact) == 96
+    assert all(q == 0 or q % 12 == 0 for q in out_exact)
+
+    out_short = _consolidate_sku_allocs([40, 35, 25], [0.45, 0.35, 0.20], [12.0, 12.0, 12.0], [12, 12, 12], 100)
+    assert sum(out_short) == 96
+    assert all(q == 0 or q % 12 == 0 for q in out_short)
+
+    sc = load_sc_data()
+    for sku in sc["skus"]:
+        sku["pack_size"] = 12.0
+    history = load_retail_history()
+    seg = segment_skus(history, train_weeks=92, base_data=sc, scale_to_base=True, strict_future_exog=True)
+    q = np.zeros((len(sc["suppliers"]), len(sc["skus"]), int(sc["horizon"])), dtype=float)
+    q[0, 0, 0] = 100.0
+    po_df = disaggregate_cluster_orders(q, sc, history, seg, train_weeks=92, start_week=93, scale_to_base=False, enforce_sku_lot_rules=True)
+    assert int(po_df["Allocated Qty"].sum()) == 96
+    assert (po_df["MOQ / Pack Advisory"] == "OK").all()
+
+
+def test_audit_retail_history_detects_missing_week_rows() -> None:
+    from src.predict_optimize import audit_retail_history
+
+    history = load_retail_history()
+    sku_0 = str(history["sku_id"].iloc[0])
+    gapped = history[~((history["sku_id"] == sku_0) & (history["week"].isin([20, 21])))].copy()
+    warns = audit_retail_history(gapped, train_weeks=92)
+    assert any("missing week row(s)" in w for w in warns)
+
+
+def test_rh_fallback_relaxes_only_end_safety_and_preserves_operational_constraints(monkeypatch: pytest.MonkeyPatch) -> None:
+    import src.predict_optimize as po
+
+    sc = load_sc_data()
+    history = load_retail_history()
+    seg = segment_skus(history, train_weeks=92, base_data=sc, scale_to_base=True, strict_future_exog=True)
+    fc = forecast_cluster_demands(
+        seg["cluster_series"],
+        train_weeks=92,
+        horizon=12,
+        service_level=0.95,
+        cluster_exog=seg["cluster_exog"],
+        strict_future_exog=True,
+        price_col_idx=seg["exog_price_col_idx"],
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+    )
+    act_data = copy.deepcopy(sc)
+    act_data["end_of_horizon_safety"] = True
+    for sa in act_data["skus"]:
+        cid = sa["id"]
+        sa["demand"] = fc["actuals"][cid].tolist()
+        sa["safety_stock"] = float(fc["safety_stocks"][cid])
+
+    orig_solve_milp = po.solve_milp
+    calls = {"n": 0}
+
+    def fake_solve_milp(data_arg: dict, *args, **kwargs) -> dict:
+        calls["n"] += 1
+        if len(data_arg["skus"][0]["demand"]) == 12:
+            return {"success": False, "optimal": False, "solve_time_sec": 0.01}
+        return orig_solve_milp(data_arg, *args, **kwargs)
+
+    monkeypatch.setattr(po, "solve_milp", fake_solve_milp)
+    res = po.solve_rolling_horizon_pto(
+        act_data,
+        seg["cluster_series"],
+        seg["cluster_exog"],
+        fc,
+        train_weeks=92,
+        mip_rel_gap=0.015,
+        time_limit=1.0,
+        strict_future_exog=True,
+        price_col_idx=seg["exog_price_col_idx"],
+        warehouse_buffer_pct=0.15,
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+        add_cost_aware_shift=False,
+        pack_mode="auto",
+    )
+    assert 1 in res["failed_weeks"]
+    assert 1 in res["fallback_weeks"]
+    assert float(np.sum(res["q"][:, :, 0])) > 0.0
+    assert res["supplier_cap_ok"] is True
+    assert res["moq_ok"] is True
+    assert res["pack_ok"] is True
+
+
+def test_rh_retries_without_cost_aware_shift_before_soft_slack(monkeypatch: pytest.MonkeyPatch) -> None:
+    import src.predict_optimize as po
+
+    sc = load_sc_data()
+    history = load_retail_history()
+    seg = segment_skus(history, train_weeks=92, base_data=sc, scale_to_base=True, strict_future_exog=True)
+    fc = forecast_cluster_demands(
+        seg["cluster_series"],
+        train_weeks=92,
+        horizon=12,
+        service_level=0.95,
+        cluster_exog=seg["cluster_exog"],
+        strict_future_exog=True,
+        price_col_idx=seg["exog_price_col_idx"],
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+    )
+    act_data = copy.deepcopy(sc)
+    for sa in act_data["skus"]:
+        cid = sa["id"]
+        sa["demand"] = fc["actuals"][cid].tolist()
+        sa["safety_stock"] = float(fc["safety_stocks"][cid])
+    fc["cost_aware_shifts"] = {s["id"]: 50.0 for s in act_data["skus"]}
+
+    orig_solve_milp = po.solve_milp
+
+    def guarded_solve_milp(data_arg: dict, *args, **kwargs) -> dict:
+        if len(data_arg["skus"][0]["demand"]) == 12 and float(data_arg["skus"][0]["demand"][0]) > float(fc["forecasts"]["SKU-01"][0]) + 10.0:
+            return {"success": False, "optimal": False, "solve_time_sec": 0.01}
+        return orig_solve_milp(data_arg, *args, **kwargs)
+
+    monkeypatch.setattr(po, "solve_milp", guarded_solve_milp)
+    res = po.solve_rolling_horizon_pto(
+        act_data,
+        seg["cluster_series"],
+        seg["cluster_exog"],
+        fc,
+        train_weeks=92,
+        mip_rel_gap=0.015,
+        time_limit=1.0,
+        strict_future_exog=True,
+        price_col_idx=seg["exog_price_col_idx"],
+        warehouse_buffer_pct=0.0,
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+        add_cost_aware_shift=True,
+        pack_mode="auto",
+    )
+    assert 1 not in res["soft_slack_weeks"]
+    assert res["failed_weeks"] == []
+    assert res["supplier_cap_ok"] is True

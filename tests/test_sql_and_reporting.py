@@ -397,3 +397,25 @@ def test_sql_07_wape_and_bias_match_scaled_forecast_metrics(tmp_path: Path) -> N
         assert 0.0 <= wape_sql < 50.0
         assert abs(bias_sql) < 50.0
         assert abs(wape_sql - float(metrics_map[cid])) <= 0.15
+
+
+def test_build_scenario_diff_rows_and_app_new_controls() -> None:
+    from src.reporting import build_scenario_diff_rows
+
+    snap_a = {"total_cost": 100.0, "purchase_cost": 60.0, "fixed_order_cost": 20.0, "holding_cost": 15.0, "backorder_cost": 5.0, "fill_rate": 0.95, "total_orders": 10, "peak_warehouse": 500.0, "avg_working_capital": 200.0, "ccc_proxy_days": 10.0}
+    snap_b = {"total_cost": 110.0, "purchase_cost": 66.0, "fixed_order_cost": 20.0, "holding_cost": 19.0, "backorder_cost": 5.0, "fill_rate": 0.98, "total_orders": 12, "peak_warehouse": 550.0, "avg_working_capital": 220.0, "ccc_proxy_days": 12.0}
+    rows = build_scenario_diff_rows(snap_a, snap_b)
+    tot_row = next(r for r in rows if r["Metric"].startswith("Total Cost"))
+    assert tot_row["Diff (B - A)"] == 10.0
+    assert tot_row["Diff (%)"] == 10.0
+
+    root = Path(__file__).resolve().parent.parent
+    at = AppTest.from_file(str(root / "app.py"), default_timeout=60)
+    at.run()
+    assert len(at.exception) == 0
+    cb_labels = [cb.label for cb in at.checkbox]
+    btn_labels = [b.label for b in at.button]
+    assert "Enforce Weekly Cash Outflow Cap (Payment-Terms Lagged)" in cb_labels
+    assert "Enforce Dual-Sourcing Cap (Max Supplier Share)" in cb_labels
+    assert "Pin Current Run as Snapshot A" in btn_labels
+    assert "Re-Optimize Around Overrides" in btn_labels

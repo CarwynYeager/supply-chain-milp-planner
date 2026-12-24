@@ -355,6 +355,14 @@ def audit_retail_history(df: pd.DataFrame, train_weeks: int | None = None) -> li
     out_cnt = int(((ratio > 3.0) | (ratio < 0.33)).sum())
     if out_cnt > 0:
         warnings.append(f"Detected {out_cnt} row(s) with extreme unit_price (>3x or <0.33x SKU median).")
+    min_w, max_w = int(df["week"].min()), int(df["week"].max())
+    n_span = max_w - min_w + 1
+    if n_span > 1:
+        sku_wk_counts = df.groupby("sku_id")["week"].nunique()
+        gap_skus = sku_wk_counts[sku_wk_counts < n_span]
+        if not gap_skus.empty:
+            missing_slots = int((n_span - gap_skus).sum())
+            warnings.append(f"Detected {len(gap_skus)} SKU(s) with {missing_slots} missing week row(s) in [{min_w}, {max_w}] (reindexed as 0 demand).")
     if train_weeks is not None and train_weeks > 0:
         min_w = int(df["week"].min())
         tr_set = set(range(min_w, min_w + int(train_weeks)))
@@ -749,6 +757,13 @@ def solve_rolling_horizon_pto(act_data: dict, cluster_series: dict, cluster_exog
                     sub["warehouse_capacity"] = w_nom
                     sub_res = solve_milp(sub, max(mip_rel_gap, 0.015), float(time_limit), use_cache=False, pack_mode=pack_mode)
                     wk_solve_time += float(sub_res.get("solve_time_sec") or 0.0)
+                if not sub_res.get("success") and add_cost_aware_shift:
+                    sub_noshift = copy.deepcopy(sub)
+                    sub_noshift["warehouse_capacity"] = w_nom
+                    for sku, raw_d in zip(sub_noshift["skus"], raw_preds):
+                        sku["demand"] = raw_d
+                    sub_res = solve_milp(sub_noshift, max(mip_rel_gap, 0.015), float(time_limit), use_cache=False, pack_mode=pack_mode)
+                    wk_solve_time += float(sub_res.get("solve_time_sec") or 0.0)
                 if not sub_res.get("success"):
                     sub["warehouse_capacity"] = w_nom
                     sub_res = solve_milp(sub, max(mip_rel_gap, 0.015), float(time_limit), use_cache=False, allow_warehouse_slack=True, pack_mode=pack_mode)
@@ -766,7 +781,8 @@ def solve_rolling_horizon_pto(act_data: dict, cluster_series: dict, cluster_exog
                 failed_weeks.append(t + 1)
                 if sub is not None and (rem_budget is None or rem_budget > 1e-6):
                     fb_sub = copy.deepcopy(sub)
-                    fb_sub["warehouse_capacity"] = float(sub["warehouse_capacity"]) * 0.90
+                    fb_sub["warehouse_capacity"] = w_nom
+                    fb_sub["end_of_horizon_safety"] = False
                     for sku, raw_d in zip(fb_sub["skus"], raw_preds):
                         sku["demand"] = raw_d
                     fb_res = solve_heuristic_baseline(fb_sub)
@@ -868,6 +884,25 @@ def _consolidate_sku_allocs(allocs: list[int], weights: list[float], eff_moqs: l
             if add_qty <= 0:
                 continue
             if out[dst] + add_qty >= eff_moqs[dst] - 1e-6:
+                out[dst] += add_qty
+                rem_cap -= add_qty
+    rem_cap = target_int - sum(out)
+    if rem_cap > 0:
+        for dst in sorted([idx for idx in range(n) if out[idx] > 0], key=lambda idx: (-weights[idx], idx)):
+            if rem_cap <= 0:
+                break
+            ps = eff_packs[dst]
+            add_qty = (rem_cap // ps) * ps if ps > 0 else rem_cap
+            if add_qty > 0 and out[dst] + add_qty >= eff_moqs[dst] - 1e-6:
+                out[dst] += add_qty
+                rem_cap -= add_qty
+    if rem_cap > 0:
+        for dst in sorted([idx for idx in range(n) if out[idx] == 0], key=lambda idx: (-weights[idx], idx)):
+            if rem_cap <= 0:
+                break
+            ps = eff_packs[dst]
+            add_qty = (rem_cap // ps) * ps if ps > 0 else rem_cap
+            if add_qty > 0 and add_qty >= eff_moqs[dst] - 1e-6:
                 out[dst] += add_qty
                 rem_cap -= add_qty
     return out

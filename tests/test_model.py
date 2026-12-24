@@ -597,3 +597,151 @@ def test_solve_milp_auto_pack_mode_small_hard_and_infeasible() -> None:
     sc_inf["skus"][0]["pack_size"] = 12.0
     res_inf = solve_milp(sc_inf, mip_rel_gap=1e-3, time_limit=5.0, use_cache=False, pack_mode="auto")
     assert res_inf["success"] is False
+
+
+def test_cash_outflow_budget_lagged_vs_weekly_budget_and_baseline() -> None:
+    sc = _tiny_sc_data()
+    sc["horizon"] = 4
+    sc["suppliers"][0]["lead_time"] = 0
+    sc["suppliers"][0]["fixed_order_cost"] = 0.0
+    sc["suppliers"][0]["payment_terms_days"] = 28.0
+    sc["suppliers"][0]["weekly_capacity"] = [500.0] * 4
+    sc["skus"][0]["initial_inventory"] = 0.0
+    sc["skus"][0]["safety_stock"] = 0.0
+    sc["skus"][0]["base_unit_cost"] = 10.0
+    sc["skus"][0]["base_moq"] = 1.0
+    sc["skus"][0]["demand"] = [20.0, 20.0, 10.0, 10.0]
+
+    sc_wb = copy.deepcopy(sc)
+    sc_wb["end_of_horizon_safety"] = False
+    sc_wb["weekly_budget"] = 150.0
+    sc_wb["min_fill_rate"] = 1.0
+    res_wb = solve_milp(sc_wb, mip_rel_gap=1e-4, time_limit=10.0, use_cache=False)
+    assert res_wb["success"] is False
+
+    sc_co = copy.deepcopy(sc)
+    sc_co["cash_outflow_budget"] = 150.0
+    sc_co["min_fill_rate"] = 1.0
+    res_co = solve_milp(sc_co, mip_rel_gap=1e-4, time_limit=10.0, use_cache=False)
+    assert res_co["success"] is True
+    assert res_co["cash_outflow_ok"] is True
+    assert max(res_co["weekly_cash_outflow"]) <= 150.0 + 1e-4
+
+    base_co = solve_heuristic_baseline(sc_co)
+    assert base_co["cash_outflow_ok"] is True
+
+    sc_tight = copy.deepcopy(sc_co)
+    sc_tight["suppliers"][0]["payment_terms_days"] = 0.0
+    sc_tight["cash_outflow_budget"] = 10.0
+    res_tight = solve_milp(sc_tight, mip_rel_gap=1e-2, time_limit=10.0, use_cache=False)
+    assert res_tight["success"] is False
+    bns = diagnose_infeasibility(sc_tight)
+    assert any("cash_outflow_budget" in b for b in bns)
+
+
+def test_max_supplier_share_dual_sourcing_and_diagnose() -> None:
+    sc = load_sc_data()
+    unconstrained = solve_milp(sc, mip_rel_gap=1e-3, time_limit=20.0, use_cache=False)
+    assert unconstrained["success"] is True
+    assert max(unconstrained["supplier_volume_shares"].values()) > 0.70
+
+    sc_ds = copy.deepcopy(sc)
+    sc_ds["max_supplier_share"] = 0.60
+    res_ds = solve_milp(sc_ds, mip_rel_gap=1e-3, time_limit=20.0, use_cache=False)
+    assert res_ds["success"] is True
+    assert res_ds["supplier_share_ok"] is True
+    assert max(res_ds["supplier_volume_shares"].values()) <= 0.60 + 1e-5
+    assert res_ds["total_cost"] >= unconstrained["total_cost"] - 1e-4
+
+    sc_bad = copy.deepcopy(sc)
+    sc_bad["min_fill_rate"] = 0.50
+    sc_bad["max_supplier_share"] = 0.20
+    res_bad = solve_milp(sc_bad, mip_rel_gap=1e-2, time_limit=10.0, use_cache=False)
+    assert res_bad["success"] is False
+    assert any("max_supplier_share" in b for b in diagnose_infeasibility(sc_bad))
+
+
+def test_po_overrides_exact_min_max_cost_invariant_and_validation() -> None:
+    from src.model import compute_override_impact
+
+    sc = load_sc_data()
+    base_opt = solve_milp(sc, mip_rel_gap=1e-3, time_limit=20.0, use_cache=False)
+    assert base_opt["success"] is True
+
+    sc_ov = copy.deepcopy(sc)
+    sc_ov["po_overrides"] = [
+        {"supplier_id": "SUP-2", "sku_id": "SKU-01", "week": 2, "mode": "exact", "qty": 60.0},
+        {"supplier_id": "SUP-3", "sku_id": "SKU-03", "week": 3, "mode": "min", "qty": 30.0},
+        {"supplier_id": "SUP-1", "sku_id": "SKU-02", "week": 1, "mode": "max", "qty": 0.0},
+    ]
+    ov_opt = solve_milp(sc_ov, mip_rel_gap=1e-3, time_limit=20.0, use_cache=False)
+    assert ov_opt["success"] is True
+    assert ov_opt["overrides_ok"] is True
+    assert abs(float(ov_opt["q"][1, 0, 1]) - 60.0) <= 1e-4
+    assert float(ov_opt["q"][2, 2, 2]) >= 30.0 - 1e-4
+    assert float(ov_opt["q"][0, 1, 0]) <= 1e-6
+
+    impact = compute_override_impact(base_opt, ov_opt)
+    assert impact["cost_of_override"] >= -1e-4
+
+    sc_past = copy.deepcopy(sc)
+    sc_past["po_overrides"] = [{"supplier_id": "SUP-1", "sku_id": "SKU-01", "week": 12, "mode": "exact", "qty": 40.0}]
+    res_past = solve_milp(sc_past, mip_rel_gap=1e-3, time_limit=10.0, use_cache=False)
+    assert res_past["success"] is False
+
+    sc_inf = copy.deepcopy(sc)
+    sc_inf["po_overrides"] = [{"supplier_id": "SUP-3", "sku_id": "SKU-01", "week": 1, "mode": "exact", "qty": 5000.0}]
+    res_inf = solve_milp(sc_inf, mip_rel_gap=1e-2, time_limit=10.0, use_cache=False)
+    assert res_inf["success"] is False
+    assert any("po_overrides" in b for b in diagnose_infeasibility(sc_inf))
+
+
+def test_run_fill_rate_pareto_monotone_and_knee() -> None:
+    from src.stress_test import run_fill_rate_pareto
+
+    sc = _tiny_sc_data()
+    sc["horizon"] = 4
+    sc["suppliers"][0]["lead_time"] = 0
+    sc["suppliers"][0]["fixed_order_cost"] = 50.0
+    sc["suppliers"][0]["weekly_capacity"] = [200.0] * 4
+    sc["skus"][0]["initial_inventory"] = 0.0
+    sc["skus"][0]["safety_stock"] = 0.0
+    sc["skus"][0]["base_unit_cost"] = 20.0
+    sc["skus"][0]["holding_cost"] = 1.0
+    sc["skus"][0]["backorder_penalty"] = 3.0
+    sc["skus"][0]["base_moq"] = 1.0
+    sc["skus"][0]["demand"] = [20.0, 20.0, 20.0, 20.0]
+
+    pareto = run_fill_rate_pareto(sc, targets=[0.50, 0.70, 0.90, 1.00], mip_rel_gap=1e-4, time_limit=10.0)
+    pts = [p for p in pareto["points"] if p["success"]]
+    assert len(pts) >= 3
+    for idx in range(len(pts) - 1):
+        assert pts[idx]["total_cost"] <= pts[idx + 1]["total_cost"] + 1e-4
+    k_idx = pareto["knee_index"]
+    assert k_idx is not None and 0 <= k_idx < len(pareto["points"])
+    assert pareto["points"][k_idx]["success"] is True
+
+
+def test_apply_policy_can_disable_json_max_supplier_share() -> None:
+    sc = load_sc_data()
+    sc["max_supplier_share"] = 0.60
+    cleared = _apply_policy(sc, False, False, 0.0, 0.0, max_supplier_share=1.0)
+    assert cleared["max_supplier_share"] is None
+
+
+def test_select_pareto_knee_rejects_concave_middle_point() -> None:
+    from src.stress_test import _select_pareto_knee
+
+    convex_pts = [
+        {"success": True, "fill_rate": 0.85, "total_cost": 100.0},
+        {"success": True, "fill_rate": 0.95, "total_cost": 110.0},
+        {"success": True, "fill_rate": 1.00, "total_cost": 200.0},
+    ]
+    assert _select_pareto_knee(convex_pts) == 1
+
+    concave_pts = [
+        {"success": True, "fill_rate": 0.85, "total_cost": 100.0},
+        {"success": True, "fill_rate": 0.92, "total_cost": 195.0},
+        {"success": True, "fill_rate": 1.00, "total_cost": 200.0},
+    ]
+    assert _select_pareto_knee(concave_pts) == 0

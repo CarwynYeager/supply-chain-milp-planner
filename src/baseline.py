@@ -21,7 +21,9 @@ def _run_greedy_baseline(data: dict, use_silver_meal: bool = False) -> dict:
 
     weekly_budget = a["weekly_budget"]
     total_budget = a["total_budget"]
+    cash_outflow_budget = a["cash_outflow_budget"]
     weekly_spend = np.zeros(T, dtype=float)
+    weekly_cash_out = np.zeros(T, dtype=float)
     total_spend = 0.0
     sup_ordered_week = np.zeros((S, T), dtype=bool)
     joint_rep = a["joint_replenishment"]
@@ -85,6 +87,13 @@ def _run_greedy_baseline(data: dict, use_silver_meal: bool = False) -> dict:
                         continue
                     if unit_price > 1e-12:
                         budget_cap = min(budget_cap, max(0.0, rem_tb) / unit_price)
+                pay_t = t + int(round(float(a["payment_terms"][s_idx]) / 7.0))
+                if cash_outflow_budget is not None and 0 <= pay_t < T:
+                    rem_co = cash_outflow_budget - weekly_cash_out[pay_t] - fc_inc
+                    if rem_co < -1e-9:
+                        continue
+                    if unit_price > 1e-12:
+                        budget_cap = min(budget_cap, max(0.0, rem_co) / unit_price)
 
                 raw_qty = min(desired, sup_rem, wh_headroom, budget_cap)
                 if eff_step > 0.0:
@@ -106,6 +115,8 @@ def _run_greedy_baseline(data: dict, use_silver_meal: bool = False) -> dict:
                     spend_inc = qty * unit_price + fc_inc
                     weekly_spend[t] += spend_inc
                     total_spend += spend_inc
+                    if 0 <= pay_t < T:
+                        weekly_cash_out[pay_t] += spend_inc
                     sup_ordered_week[s_idx, t] = True
 
     solve_time = time.perf_counter() - t_start
