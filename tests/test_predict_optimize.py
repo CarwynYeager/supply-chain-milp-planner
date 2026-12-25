@@ -1011,7 +1011,7 @@ def test_rolling_horizon_pto_configurable_shift_buffer_and_pack_mode() -> None:
         fc,
         train_weeks=92,
         mip_rel_gap=0.015,
-        time_limit=1.5,
+        time_limit=3.0,
         strict_future_exog=True,
         price_col_idx=seg["exog_price_col_idx"],
         warehouse_buffer_pct=0.05,

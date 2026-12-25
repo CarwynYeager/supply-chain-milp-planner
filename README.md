@@ -220,7 +220,7 @@ Executed via `python -m src.predict_optimize` (`service_level = 0.95`, `strict_f
 
 ### Unscaled Retail Scale & Rolling-Horizon A/B Benchmark
 
-Measured on `data/online_retail_II_sku_weekly_train92.csv` (`scale_to_base=False`, unscaled retail demand against enterprise-matched network parameters):
+Measured on `data/online_retail_II_sku_weekly_train92.csv` (`scale_to_base=False`, unscaled retail demand against enterprise-matched network parameters; captured prior to commit `1e5bb97`, which added shared per-week `wk_budget` and unshifted `sub_noshift` slack fallback—a 6-scenario ablation on `1e5bb97` measured `-0.29%` to `+4.29%` cost variance while cutting Week-1 peak solve time from `12.526s` to `3.822s` and restoring `op_feasible=True` on `M20_F5_Tight_Slow|shift=False`):
 
 - **Case-Pack Scaling (`pack_size=12`, `time_limit=10s`, `1x / 10x / 100x`):** `strict_milp` hits the `10s` time limit without a primal solution across all 3 scales, whereas `relaxed_round` and `auto` produce feasible, pack-compliant (`pack_ok=True`) plans at all 3 scales (`1x`: `7.31s` / `10.02s`, saving `+25.44%` vs. Order-up-to and `+11.68%` vs. Silver-Meal at `99.97%` Fill Rate; `10x` and `100x` finish in `10.4s–12.7s` with wider monolithic gaps, reinforcing Tab 4's cluster aggregation).
 - **18-Scenario Rolling-Horizon A/B Grid (`time_limit=2.5s/wk`, `scale_to_base=False`):**
@@ -235,7 +235,7 @@ Measured on `data/online_retail_II_sku_weekly_train92.csv` (`scale_to_base=False
 
 #### Independent Real-Demand & Parametric Sensitivity Verification (Path B)
 
-Measured on `data/online_retail_II_sku_weekly_train92.csv` (`scale_to_base=False`, `strict_future_exog=True`, `end_of_horizon_safety=True`):
+Measured on `data/online_retail_II_sku_weekly_train92.csv` (`scale_to_base=False`, `strict_future_exog=True`, `end_of_horizon_safety=True`; 20-scenario sweep and 30-seed Monte Carlo tables were captured prior to commit `1e5bb97`):
 
 - **20-Scenario Parametric Sweep:** On the 18-scenario core grid, `RH MILP (shift=True)` wins `18/18` vs. RH Order-up-to (`+21.80%` mean savings) and `18/18` vs. RH Silver-Meal (`+26.05%` mean savings, `97.83%` mean Fill Rate); `RH MILP (shift=False)` wins `18/18` vs. RH Order-up-to (`+24.67%`) and `17/18` vs. RH Silver-Meal (`+28.66%`, `94.11%` mean Fill Rate). On the 2 split `2x2` cases, `M35_FC-med_Slow_Loose` saves `+30.76%` vs. RH Silver-Meal (`67.26%` Peak WH) and `M35_FC-med_Fast_Tight` saves `+0.67%` (`99.17%` Fill Rate). After adding the nominal-capacity retry without `cost_aware_shift`, the tightest case `M35_FC-high_Slow_Tight` reduces `failed_weeks` from `[10]` to `[]` (`Peak WH 142.24% -> 116.78%`, `Fill Rate 92.80% -> 95.66%`).
 - **30-Seed Monte Carlo Static PO Replay (Lead-Time & Demand Perturbation):** On `M35_FC-med_Slow_Tight`, `RH MILP (shift=True)` achieves `$189,135.67` mean realized cost (`P90 $193,428.28`, `-1.91 pp` mean fill drop) vs. RH Silver-Meal `$405,730.91` (`P90 $416,644.96`, `-3.38 pp`); on `M20_FC-low_Fast_Loose`, `RH MILP (shift=True)` achieves `$216,986.77` mean vs. RH Silver-Meal `$222,248.60`.
