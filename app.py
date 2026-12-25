@@ -212,8 +212,8 @@ def _infer_clean_train_weeks(raw_df: pd.DataFrame, horizon: int) -> int | None:
 
 
 @st.cache_data(show_spinner=False, max_entries=16, ttl=1800)
-def cached_pto_pipeline(service_level: float, mip_rel_gap: float, scale_to_base: bool = True, strict_future_exog: bool = True, csv_bytes: bytes = b"", json_bytes: bytes = b"", joint_rep: bool = False, end_safety: bool = False, pack_size: float | None = 0.0, weekly_budget: float = 0.0, peak_receipt_cap: bool = False, integer_orders: bool = False, w_max: float | None = None, total_budget: float = 0.0, cash_outflow_budget: float = 0.0, max_supplier_share: float | None = None, auto_clean_csv: bool = False, enforce_sku_lot_rules: bool = False, warehouse_buffer_pct: float = 0.15, add_cost_aware_shift: bool = True, pack_mode: str = "auto") -> dict:
-    if not csv_bytes and not json_bytes and _is_default_w_max(w_max) and _no_policy(joint_rep, end_safety, pack_size, weekly_budget, peak_receipt_cap, integer_orders, total_budget, cash_outflow_budget, max_supplier_share) and scale_to_base and strict_future_exog and not enforce_sku_lot_rules and abs(service_level - 0.95) < 1e-9 and abs(mip_rel_gap - 0.005) < 1e-9 and abs(warehouse_buffer_pct - 0.15) < 1e-9 and add_cost_aware_shift and pack_mode == "auto" and (pto := load_disk_cache().get("pto_default")) is not None:
+def cached_pto_pipeline(service_level: float, mip_rel_gap: float, scale_to_base: bool = True, strict_future_exog: bool = True, csv_bytes: bytes = b"", json_bytes: bytes = b"", joint_rep: bool = False, end_safety: bool = False, pack_size: float | None = 0.0, weekly_budget: float = 0.0, peak_receipt_cap: bool = False, integer_orders: bool = False, w_max: float | None = None, total_budget: float = 0.0, cash_outflow_budget: float = 0.0, max_supplier_share: float | None = None, auto_clean_csv: bool = False, enforce_sku_lot_rules: bool = False, warehouse_buffer_pct: float = 0.15, add_cost_aware_shift: bool = True, pack_mode: str = "auto", rh_time_limit: float = 4.0) -> dict:
+    if not csv_bytes and not json_bytes and _is_default_w_max(w_max) and _no_policy(joint_rep, end_safety, pack_size, weekly_budget, peak_receipt_cap, integer_orders, total_budget, cash_outflow_budget, max_supplier_share) and scale_to_base and strict_future_exog and not enforce_sku_lot_rules and abs(service_level - 0.95) < 1e-9 and abs(mip_rel_gap - 0.005) < 1e-9 and abs(warehouse_buffer_pct - 0.15) < 1e-9 and add_cost_aware_shift and pack_mode == "auto" and abs(rh_time_limit - 4.0) < 1e-9 and (pto := load_disk_cache().get("pto_default")) is not None:
         return pto
     base_d = _apply_policy(_base_from_bytes(json_bytes), joint_rep, end_safety, pack_size, weekly_budget, peak_receipt_cap, integer_orders=integer_orders, w_max=w_max, total_budget=total_budget, cash_outflow_budget=cash_outflow_budget, max_supplier_share=max_supplier_share)
     if csv_bytes:
@@ -221,7 +221,7 @@ def cached_pto_pipeline(service_level: float, mip_rel_gap: float, scale_to_base:
         hist_df = clean_retail_history_df(raw_df, train_weeks=_infer_clean_train_weeks(raw_df, int(base_d["horizon"])))[0] if auto_clean_csv else raw_df
     else:
         hist_df = None
-    return run_predict_then_optimize(service_level=service_level, mip_rel_gap=mip_rel_gap, history_df=hist_df, base_data=base_d, scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, enforce_sku_lot_rules=enforce_sku_lot_rules, warehouse_buffer_pct=warehouse_buffer_pct, add_cost_aware_shift=add_cost_aware_shift, pack_mode=pack_mode)
+    return run_predict_then_optimize(service_level=service_level, mip_rel_gap=mip_rel_gap, history_df=hist_df, base_data=base_d, scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, enforce_sku_lot_rules=enforce_sku_lot_rules, warehouse_buffer_pct=warehouse_buffer_pct, add_cost_aware_shift=add_cost_aware_shift, pack_mode=pack_mode, rh_time_limit=rh_time_limit)
 
 
 @st.cache_data(show_spinner=False, max_entries=16, ttl=1800)
@@ -796,21 +796,22 @@ def main() -> None:
             if st.button("Run Predict-then-Optimize Pipeline", type="primary"):
                 st.session_state["pto_ready"] = True
         live_wh_buf_pct = 0
-        rh_cost_aware_shift, rh_wh_buf_pct = True, 15
+        rh_cost_aware_shift, rh_wh_buf_pct, rh_time_limit = True, 15, 4.0
         if planning_mode == "Live Future Forecast & Plan":
             live_wh_buf_pct = st.slider("Live Warehouse Capacity Buffer (%)", min_value=0, max_value=20, value=0, step=5, help="Reserves warehouse capacity headroom in Live Mode to absorb +/-20% demand forecast error.")
         else:
             with st.expander("Rolling-Horizon Tuning (Optional)", expanded=False):
                 rh_cost_aware_shift = st.checkbox("Rolling-Horizon Cost-Aware Demand Shift", value=True, help="Applies newsvendor quantile demand shift before weekly re-optimization (preserves >95% Fill Rate; disable to prioritize lower cost and tighter warehouse headroom).")
                 rh_wh_buf_pct = st.slider("Rolling-Horizon Warehouse Capacity Buffer (%)", min_value=0, max_value=20, value=15, step=5, help="Reserves warehouse capacity headroom during weekly rolling-horizon re-optimization (default 15%).")
-        st.caption("Rolling-Horizon subproblems enforce a minimum 1.5% MIP gap and 4s/week time cap for interactive responsiveness; Backtest assumes scheduled promo/holiday calendar flags are known in advance (strict_future_exog masks future price changes).")
+                rh_time_limit = st.slider("RH Weekly Time Limit (s)", min_value=2.0, max_value=15.0, value=4.0, step=1.0, help="Per-week solver time budget for Rolling-Horizon re-optimization (default 4.0s; increase to 8-15s for tighter optimality gaps on complex or case-pack datasets).")
+        st.caption(f"Rolling-Horizon subproblems enforce a minimum 1.5% MIP gap and {rh_time_limit:.0f}s/week time cap (configurable in Rolling-Horizon Tuning); Backtest assumes scheduled promo/holiday calendar flags are known in advance (strict_future_exog masks future price changes).")
         custom_scale_warn = get_custom_csv_scale_warning(uploaded_csv is not None and csv_valid, bool(json_bytes), scale_to_base, float(live_wh_buf_pct) / 100.0)
         if custom_scale_warn:
             st.warning(custom_scale_warn)
         if st.session_state.get("pto_ready", False) and csv_valid:
             if planning_mode == "Backtest Evaluation (Holdout)":
                 with st.spinner("Running 3-layer ML + MILP backtest pipeline..."):
-                    pto_res = cached_pto_pipeline(service_level=float(service_alpha), mip_rel_gap=float(tab4_gap), scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, csv_bytes=csv_bytes, json_bytes=json_bytes, w_max=w_max, auto_clean_csv=auto_clean_csv, enforce_sku_lot_rules=enforce_sku_lot_rules, warehouse_buffer_pct=float(rh_wh_buf_pct) / 100.0, add_cost_aware_shift=rh_cost_aware_shift, pack_mode=pto_pack_mode, **pol_kw)
+                    pto_res = cached_pto_pipeline(service_level=float(service_alpha), mip_rel_gap=float(tab4_gap), scale_to_base=scale_to_base, strict_future_exog=strict_future_exog, csv_bytes=csv_bytes, json_bytes=json_bytes, w_max=w_max, auto_clean_csv=auto_clean_csv, enforce_sku_lot_rules=enforce_sku_lot_rules, warehouse_buffer_pct=float(rh_wh_buf_pct) / 100.0, add_cost_aware_shift=rh_cost_aware_shift, pack_mode=pto_pack_mode, rh_time_limit=float(rh_time_limit), **pol_kw)
                 if not pto_res.get("success", True):
                     _render_solver_error("Predict-then-Optimize solver error", pto_res)
                 else:
