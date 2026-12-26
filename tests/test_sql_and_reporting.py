@@ -369,6 +369,7 @@ def test_app_has_total_budget_control_and_sql_view_has_fill_rate() -> None:
     assert "Case-Pack / Integer Solver Mode" in sb_labels
     assert "Rolling-Horizon Cost-Aware Demand Shift" in cb_labels
     assert "Rolling-Horizon Warehouse Capacity Buffer (%)" in sl_labels
+    assert "RH Weekly Time Limit (s)" in sl_labels
 
 
 def test_sql_07_wape_and_bias_match_scaled_forecast_metrics(tmp_path: Path) -> None:
@@ -419,3 +420,28 @@ def test_build_scenario_diff_rows_and_app_new_controls() -> None:
     assert "Enforce Dual-Sourcing Cap (Max Supplier Share)" in cb_labels
     assert "Pin Current Run as Snapshot A" in btn_labels
     assert "Re-Optimize Around Overrides" in btn_labels
+
+
+def test_cached_pto_pipeline_rh_time_limit_cache_hit_and_miss(monkeypatch) -> None:
+    import app as sc_app
+
+    captured: list[dict] = []
+
+    def _fake_run(**kwargs) -> dict:
+        captured.append(kwargs)
+        return {"sentinel": "computed", "rh_time_limit": kwargs["rh_time_limit"]}
+
+    monkeypatch.setattr(sc_app, "load_disk_cache", lambda: {"pto_default": {"sentinel": "disk_cache"}})
+    monkeypatch.setattr(sc_app, "run_predict_then_optimize", _fake_run)
+    sc_app.cached_pto_pipeline.clear()
+    try:
+        res_hit = sc_app.cached_pto_pipeline(service_level=0.95, mip_rel_gap=0.005)
+        assert res_hit == {"sentinel": "disk_cache"}
+        assert captured == []
+
+        res_miss = sc_app.cached_pto_pipeline(service_level=0.95, mip_rel_gap=0.005, rh_time_limit=6.0)
+        assert res_miss == {"sentinel": "computed", "rh_time_limit": 6.0}
+        assert len(captured) == 1
+        assert captured[0]["rh_time_limit"] == 6.0
+    finally:
+        sc_app.cached_pto_pipeline.clear()

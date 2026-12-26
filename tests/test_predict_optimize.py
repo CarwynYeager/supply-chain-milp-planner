@@ -961,7 +961,7 @@ def test_legacy_price_col_idx_only_fallback_emits_warning() -> None:
 
 
 def test_rolling_horizon_pto_configurable_shift_buffer_and_pack_mode() -> None:
-    from src.model import is_plan_feasible
+    from src.model import is_operational_feasible, is_plan_feasible
     from src.predict_optimize import solve_rolling_horizon_pto
 
     sc = load_sc_data()
@@ -992,7 +992,7 @@ def test_rolling_horizon_pto_configurable_shift_buffer_and_pack_mode() -> None:
         fc,
         train_weeks=92,
         mip_rel_gap=0.015,
-        time_limit=3.0,
+        time_limit=4.0,
         strict_future_exog=True,
         price_col_idx=seg["exog_price_col_idx"],
         warehouse_buffer_pct=0.0,
@@ -1000,6 +1000,8 @@ def test_rolling_horizon_pto_configurable_shift_buffer_and_pack_mode() -> None:
         add_cost_aware_shift=False,
         pack_mode="auto",
     )
+    assert is_operational_feasible(res_noshift) is True
+    assert res_noshift["warehouse_ok"] is True
     assert res_noshift["pack_ok"] is True
     assert res_noshift["supplier_cap_ok"] is True
     assert res_noshift["moq_ok"] is True
@@ -1251,4 +1253,125 @@ def test_run_pto_exposes_operational_feasibility_keys() -> None:
     assert isinstance(res["rolling_pto_operational_feasible"], bool)
     assert isinstance(res["rolling_pto_end_inv_ok"], bool)
     assert isinstance(res["rolling_pto_warehouse_ok"], bool)
+
+
+def test_clean_retail_history_normalizes_placeholder_categories() -> None:
+    import pandas as pd
+    from src.predict_optimize import clean_retail_history_df
+
+    df = pd.DataFrame(
+        {
+            "week": [1, 2, 3, 4, 5, 6, 7],
+            "sku_id": ["S1"] * 7,
+            "category": ["?", "n/a", "NA", " None ", "", None, "Electronics"],
+            "unit_price": [10.0] * 7,
+            "demand": [5.0] * 7,
+        }
+    )
+    cleaned, stats = clean_retail_history_df(df)
+    assert stats["normalized_category_rows"] == 6
+    assert cleaned["category"].tolist() == ["Unknown"] * 6 + ["Electronics"]
+
+
+def test_rh_cost_aware_shift_throttled_when_warehouse_tight() -> None:
+    import src.predict_optimize as po
+
+    sc = load_sc_data()
+    history = load_retail_history()
+    seg = segment_skus(history, train_weeks=92, base_data=sc, scale_to_base=True, strict_future_exog=True)
+    fc = forecast_cluster_demands(
+        seg["cluster_series"],
+        train_weeks=92,
+        horizon=12,
+        service_level=0.95,
+        cluster_exog=seg["cluster_exog"],
+        strict_future_exog=True,
+        price_col_idx=seg["exog_price_col_idx"],
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+    )
+    fc["cost_aware_shifts"] = {s["id"]: 50.0 for s in sc["skus"]}
+
+    wide_sc = copy.deepcopy(sc)
+    net_inv = np.array([float(s["initial_inventory"]) for s in wide_sc["skus"]], dtype=float)
+    arrivals = np.zeros((len(wide_sc["skus"]), wide_sc["horizon"]), dtype=float)
+    sub_wide, raw_wide = po._prepare_rh_subproblem(
+        wide_sc,
+        0,
+        net_inv,
+        arrivals,
+        seg["cluster_series"],
+        seg["cluster_exog"],
+        fc,
+        92,
+        True,
+        seg["exog_price_col_idx"],
+        add_cost_aware_shift=True,
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+    )
+    assert sub_wide["skus"][0]["demand"][0] > raw_wide[0][0] + 40.0
+
+    tight_sc = copy.deepcopy(sc)
+    tight_sc["warehouse_capacity"] = 600.0
+    sub_tight, raw_tight = po._prepare_rh_subproblem(
+        tight_sc,
+        0,
+        net_inv,
+        arrivals,
+        seg["cluster_series"],
+        seg["cluster_exog"],
+        fc,
+        92,
+        True,
+        seg["exog_price_col_idx"],
+        add_cost_aware_shift=True,
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+    )
+    assert abs(float(sub_tight["skus"][0]["demand"][0]) - float(raw_tight[0][0])) < 1e-6
+
+
+def test_rh_last_deliverable_week_relaxes_eoh_before_heuristic_fallback() -> None:
+    import src.predict_optimize as po
+
+    sc = load_sc_data()
+    history = load_retail_history()
+    seg = segment_skus(history, train_weeks=92, base_data=sc, scale_to_base=True, strict_future_exog=True)
+    fc = forecast_cluster_demands(
+        seg["cluster_series"],
+        train_weeks=92,
+        horizon=12,
+        service_level=0.95,
+        cluster_exog=seg["cluster_exog"],
+        strict_future_exog=True,
+        price_col_idx=seg["exog_price_col_idx"],
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+    )
+    act_data = copy.deepcopy(sc)
+    act_data["end_of_horizon_safety"] = True
+    act_data["suppliers"][2]["lead_time"] = 0
+    act_data["suppliers"][2]["weekly_capacity"][-1] = 5.0
+    for sup in act_data["suppliers"][:2]:
+        sup["lead_time"] = 2
+    for sa in act_data["skus"]:
+        cid = sa["id"]
+        sa["demand"] = fc["actuals"][cid].tolist()
+        sa["safety_stock"] = 100.0
+        sa["initial_inventory"] = 0.0
+    res = po.solve_rolling_horizon_pto(
+        act_data,
+        seg["cluster_series"],
+        seg["cluster_exog"],
+        fc,
+        train_weeks=92,
+        mip_rel_gap=0.015,
+        time_limit=2.0,
+        strict_future_exog=True,
+        price_col_idx=seg["exog_price_col_idx"],
+        warehouse_buffer_pct=0.0,
+        exog_mask_col_idx=seg["exog_mask_col_idx"],
+        add_cost_aware_shift=False,
+        pack_mode="auto",
+    )
+    assert 12 in res["relaxed_eoh_weeks"]
+    assert 12 not in res["failed_weeks"]
+    assert 12 not in res["fallback_weeks"]
 

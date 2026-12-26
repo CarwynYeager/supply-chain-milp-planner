@@ -799,3 +799,36 @@ def test_pack_mode_auto_respects_time_limit(monkeypatch) -> None:
     assert seen_tls[1][0] is True
     assert 1.5 - 1e-6 <= seen_tls[1][1] <= 2.0 + 1e-6
 
+
+def test_assess_milp_scale_and_guard_for_large_n() -> None:
+    from src.model import assess_milp_scale
+
+    small_sc = load_sc_data()
+    small_info = assess_milp_scale(small_sc)
+    assert small_info["is_large_scale"] is False
+    assert small_info["warning"] is None
+    small_res = solve_milp(small_sc, mip_rel_gap=1e-2, time_limit=5.0, use_cache=False)
+    assert small_res["scale_warning"] is None
+
+    large_sc = copy.deepcopy(small_sc)
+    base_skus = small_sc["skus"]
+    large_skus = []
+    for k in range(60):
+        item = copy.deepcopy(base_skus[k % len(base_skus)])
+        item["id"] = f"SKU-{k + 1:03d}"
+        large_skus.append(item)
+    large_sc["skus"] = large_skus
+    large_sc["warehouse_capacity"] = float(small_sc["warehouse_capacity"]) * 10.0
+
+    large_info = assess_milp_scale(large_sc)
+    assert large_info["n_skus"] == 60
+    assert large_info["n_binary_vars"] == 3 * 60 * 12
+    assert large_info["is_large_scale"] is True
+    assert "clustering" in str(large_info["warning"])
+
+    guarded_res = solve_milp(large_sc, mip_rel_gap=1e-2, time_limit=5.0, use_cache=False, max_direct_skus=30)
+    assert guarded_res["success"] is False
+    assert guarded_res["solve_time_sec"] < 0.2
+    assert "max_direct_skus=30" in guarded_res["message"]
+    assert guarded_res["scale_warning"] == large_info["warning"]
+

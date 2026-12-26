@@ -804,7 +804,7 @@ def main() -> None:
                 rh_cost_aware_shift = st.checkbox("Rolling-Horizon Cost-Aware Demand Shift", value=True, help="Applies newsvendor quantile demand shift before weekly re-optimization (preserves >95% Fill Rate; disable to prioritize lower cost and tighter warehouse headroom).")
                 rh_wh_buf_pct = st.slider("Rolling-Horizon Warehouse Capacity Buffer (%)", min_value=0, max_value=20, value=15, step=5, help="Reserves warehouse capacity headroom during weekly rolling-horizon re-optimization (default 15%).")
                 rh_time_limit = st.slider("RH Weekly Time Limit (s)", min_value=2.0, max_value=15.0, value=4.0, step=1.0, help="Per-week solver time budget for Rolling-Horizon re-optimization (default 4.0s; increase to 8-15s for tighter optimality gaps on complex or case-pack datasets).")
-        st.caption(f"Rolling-Horizon subproblems enforce a minimum 1.5% MIP gap and {rh_time_limit:.0f}s/week time cap (configurable in Rolling-Horizon Tuning); Backtest assumes scheduled promo/holiday calendar flags are known in advance (strict_future_exog masks future price changes).")
+            st.caption(f"Rolling-Horizon subproblems enforce a minimum 1.5% MIP gap and {rh_time_limit:.0f}s/week time cap (configurable in Rolling-Horizon Tuning); Backtest assumes scheduled promo/holiday calendar flags are known in advance (strict_future_exog masks future price changes).")
         custom_scale_warn = get_custom_csv_scale_warning(uploaded_csv is not None and csv_valid, bool(json_bytes), scale_to_base, float(live_wh_buf_pct) / 100.0)
         if custom_scale_warn:
             st.warning(custom_scale_warn)

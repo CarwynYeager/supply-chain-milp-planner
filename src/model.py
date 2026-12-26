@@ -12,6 +12,8 @@ import numpy as np
 DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "supply_chain_dataset.json"
 SAFETY_PENALTY_MULT = 3.0
 VALID_PACK_MODES = ("strict_milp", "relaxed_round", "auto")
+RECOMMENDED_MAX_DIRECT_SKUS = 60
+RECOMMENDED_MAX_BINARY_VARS = 2000
 _SOLVE_CACHE: dict[tuple[str, float, bool, str], dict] = {}
 _CACHE_LOCK = threading.Lock()
 
@@ -871,25 +873,59 @@ def _solve_milp_core(
     }
 
 
-def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, use_cache: bool = True, allow_warehouse_slack: bool = False, pack_mode: str = "strict_milp") -> dict:
+def assess_milp_scale(data: dict, arrays: dict | None = None) -> dict:
+    a = arrays if arrays is not None else extract_arrays(data)
+    n_suppliers = int(a["S"])
+    n_skus = int(a["N"])
+    horizon = int(a["T"])
+    joint_rep = bool(a["joint_replenishment"])
+    _, is_int_ord = _effective_order_steps(a["pack_sizes"], a["integer_orders"])
+    n_int_q = int(np.sum(is_int_ord)) * n_suppliers * horizon
+    n_binary_vars = n_suppliers * n_skus * horizon + (n_suppliers * horizon if joint_rep else 0)
+    is_large = (n_skus >= RECOMMENDED_MAX_DIRECT_SKUS) or (n_binary_vars >= RECOMMENDED_MAX_BINARY_VARS)
+    warning = (
+        f"Large direct MILP scale (N={n_skus}, binary_vars={n_binary_vars}, int_q_vars={n_int_q}): "
+        "HiGHS may not converge within short time_limit or may exceed wall-clock limit during presolve. "
+        "Consider SKU clustering (segment_skus) or increasing time_limit."
+    ) if is_large else None
+    return {
+        "n_suppliers": n_suppliers,
+        "n_skus": n_skus,
+        "horizon": horizon,
+        "n_binary_vars": n_binary_vars,
+        "n_int_q_vars": n_int_q,
+        "is_large_scale": is_large,
+        "warning": warning,
+    }
+
+
+def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, use_cache: bool = True, allow_warehouse_slack: bool = False, pack_mode: str = "strict_milp", max_direct_skus: int | None = None) -> dict:
     if pack_mode not in VALID_PACK_MODES:
         return _fail(-1, f"Invalid pack_mode: {pack_mode!r}. Expected one of {VALID_PACK_MODES}.", 0.0)
     ok, err = validate_sc_data(data, min_horizon=1, allow_init_over_capacity=allow_warehouse_slack)
     if not ok:
         return _fail(-1, f"Invalid input data: {err}", 0.0)
     key = (json.dumps(data, sort_keys=True, separators=(",", ":")), float(mip_rel_gap), bool(allow_warehouse_slack), str(pack_mode)) if use_cache else None
-    if key is not None:
+    if key is not None and (max_direct_skus is None or len(data["skus"]) <= int(max_direct_skus)):
         with _CACHE_LOCK:
             if key in _SOLVE_CACHE:
                 return _clone(_SOLVE_CACHE[key])
 
     a = extract_arrays(data)
+    scale_info = assess_milp_scale(data, arrays=a)
+    if max_direct_skus is not None and int(a["N"]) > int(max_direct_skus):
+        out = _fail(-1, f"Direct MILP rejected by scale guard: N={a['N']} exceeds max_direct_skus={max_direct_skus}. Use SKU clustering (segment_skus) before solving.", 0.0)
+        out["scale_warning"] = scale_info["warning"]
+        return out
+
     steps, is_int_ord = _effective_order_steps(a["pack_sizes"], a["integer_orders"])
     has_int_q = bool(np.any(is_int_ord))
 
     if pack_mode == "strict_milp" or not has_int_q:
         out = _solve_milp_core(data, a, steps, is_int_ord, mip_rel_gap, time_limit, allow_warehouse_slack, relax_q_integrality=False)
     elif pack_mode == "relaxed_round":
+        out = _solve_milp_core(data, a, steps, is_int_ord, mip_rel_gap, time_limit, allow_warehouse_slack, relax_q_integrality=True)
+    elif scale_info["is_large_scale"]:
         out = _solve_milp_core(data, a, steps, is_int_ord, mip_rel_gap, time_limit, allow_warehouse_slack, relax_q_integrality=True)
     else:
         t_start = time.perf_counter()
@@ -913,6 +949,7 @@ def solve_milp(data: dict, mip_rel_gap: float = 1e-4, time_limit: float = 30.0, 
                 out = strict_out
             out["solve_time_sec"] = float(total_dt)
 
+    out["scale_warning"] = scale_info["warning"]
     if key is not None and out.get("optimal"):
         with _CACHE_LOCK:
             if len(_SOLVE_CACHE) >= 256:

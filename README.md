@@ -329,7 +329,7 @@ python -m streamlit run app.py
 # 5. Build SQLite Star Schema & Power BI CSVs (4 Dim, 4 Fact tables)
 python -m src.star_schema
 
-# 6. Run Automated Verification Suite (175 pytest cases: unit, integration & Hypothesis property-based invariants)
+# 6. Run Automated Verification Suite (180 pytest cases: unit, integration & Hypothesis property-based invariants)
 python -m pytest tests -v
 # Fast local Hypothesis property-test run (dev profile):
 python -m pytest --hypothesis-profile=dev tests/test_properties.py tests/test_property_invariants.py -q

@@ -214,12 +214,15 @@ def normalize_retail_history_df(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+PLACEHOLDER_CATEGORIES = frozenset({"?", "unknown", "n/a", "na", "none", "null", "nan", ""})
+
+
 def clean_retail_history_df(df: pd.DataFrame, train_weeks: int | None = None) -> tuple[pd.DataFrame, dict]:
     if not isinstance(df, pd.DataFrame) or df.empty:
-        return df, {"dropped_rows": 0, "clamped_negative_rows": 0, "imputed_price_rows": 0, "dedup_merged_rows": 0}
+        return df, {"dropped_rows": 0, "clamped_negative_rows": 0, "imputed_price_rows": 0, "dedup_merged_rows": 0, "normalized_category_rows": 0}
     out = normalize_retail_history_df(df.copy())
     if "week" not in out.columns or "sku_id" not in out.columns:
-        return out, {"dropped_rows": 0, "clamped_negative_rows": 0, "imputed_price_rows": 0, "dedup_merged_rows": 0}
+        return out, {"dropped_rows": 0, "clamped_negative_rows": 0, "imputed_price_rows": 0, "dedup_merged_rows": 0, "normalized_category_rows": 0}
     raw_len = len(out)
     out["week"] = pd.to_numeric(out["week"], errors="coerce").replace([np.inf, -np.inf], np.nan)
     out["sku_id"] = out["sku_id"].astype(str).str.strip()
@@ -229,8 +232,13 @@ def clean_retail_history_df(df: pd.DataFrame, train_weeks: int | None = None) ->
     dropped_rows = raw_len - len(out)
     if "category" not in out.columns:
         out["category"] = "Unknown"
+        normalized_category_rows = len(out)
     else:
-        out["category"] = out["category"].fillna("Unknown").astype(str).str.strip().replace("", "Unknown")
+        cat_raw = out["category"]
+        cat_str = cat_raw.fillna("").astype(str).str.strip()
+        is_placeholder = cat_raw.isna() | cat_str.str.lower().isin(PLACEHOLDER_CATEGORIES)
+        normalized_category_rows = int((is_placeholder & (cat_str != "Unknown")).sum())
+        out["category"] = np.where(is_placeholder, "Unknown", cat_str)
     if "demand" not in out.columns:
         out["demand"] = 0.0
     out["demand"] = pd.to_numeric(out["demand"], errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0)
@@ -288,6 +296,7 @@ def clean_retail_history_df(df: pd.DataFrame, train_weeks: int | None = None) ->
         "clamped_negative_rows": clamped_negative_rows,
         "imputed_price_rows": imputed_price_rows,
         "dedup_merged_rows": dedup_merged_rows,
+        "normalized_category_rows": normalized_category_rows,
     }
 
 
@@ -342,7 +351,7 @@ def audit_retail_history(df: pd.DataFrame, train_weeks: int | None = None) -> li
     if not isinstance(df, pd.DataFrame) or df.empty:
         return warnings
     cat_norm = df["category"].astype(str).str.strip().str.lower()
-    bad_cat = df[cat_norm.isin({"?", "unknown", "n/a", "na", "none", ""}) | df["category"].isna()]
+    bad_cat = df[cat_norm.isin(PLACEHOLDER_CATEGORIES) | df["category"].isna()]
     if not bad_cat.empty:
         warnings.append(f"Detected {int(bad_cat['sku_id'].nunique())} SKU(s) ({len(bad_cat)} rows) with placeholder/missing category labels (e.g. '?').")
     wk_sum = df.groupby("week")["demand"].sum()
@@ -674,6 +683,35 @@ def forecast_cluster_demands(cluster_series: dict, train_weeks: int = 92, horizo
     return {"forecasts": forecasts, "actuals": actuals, "lower_bounds": lower_bounds, "upper_bounds": upper_bounds, "safety_stocks": safety_stocks, "selected_models": selected_models, "model_specs": model_specs, "cost_aware_shifts": cost_aware_shifts, "cost_aware_forecasts": cost_aware_forecasts, "metrics_df": pd.DataFrame(rows)}
 
 
+def _compute_warehouse_shift_scale(
+    act_data: dict,
+    t: int,
+    net_inv: np.ndarray,
+    arrivals_sched: np.ndarray,
+    raw_preds: list[list[float]],
+    raw_shifts: np.ndarray,
+) -> float:
+    w_nom = float(act_data.get("warehouse_capacity", 0.0))
+    vols = np.array([float(s.get("volume_per_unit", s.get("unit_volume", 1.0))) for s in act_data["skus"]], dtype=float)
+    shift_vol = float(np.dot(vols, np.maximum(0.0, raw_shifts)))
+    if w_nom <= 1e-9 or shift_vol <= 1e-9:
+        return 0.0
+    init_vol = float(np.dot(vols, np.maximum(0.0, net_inv)))
+    min_lead = min(int(s["lead_time"]) for s in act_data["suppliers"])
+    T = int(act_data["horizon"])
+    win_end = min(T, t + max(1, min_lead))
+    in_transit_vol = float(np.dot(vols, np.sum(arrivals_sched[:, t:win_end], axis=1)))
+    if init_vol / w_nom >= 0.70 or (init_vol + in_transit_vol) / w_nom >= 0.90:
+        return 0.0
+    safeties = np.array([float(s["safety_stock"]) for s in act_data["skus"]], dtype=float)
+    ss_vol = float(np.dot(vols, safeties))
+    wk_dem_vol = float(np.dot(vols, [float(np.mean(p)) if p else 0.0 for p in raw_preds]))
+    target_cap = 0.85 * w_nom
+    headroom = max(0.0, target_cap - max(init_vol, ss_vol + wk_dem_vol))
+    eff_lt = max(1.0, float(min_lead))
+    return float(min(1.0, max(0.0, headroom / max(eff_lt * shift_vol, 1e-9))))
+
+
 def _prepare_rh_subproblem(act_data: dict, t: int, net_inv: np.ndarray, arrivals_sched: np.ndarray, cluster_series: dict, cluster_exog: dict, fc: dict, train_weeks: int, strict_future_exog: bool, price_col_idx: dict[str, int | None] | None, rem_budget: float | None = None, add_cost_aware_shift: bool = False, exog_mask_col_idx: dict[str, tuple[int, ...]] | None = None, series_arrays: dict[str, np.ndarray] | None = None, exog_arrays: dict[str, np.ndarray | None] | None = None, mask_cols_map: dict[str, tuple[int, ...]] | None = None) -> tuple[dict, list[list[float]]]:
     T = int(act_data["horizon"])
     rem = T - t
@@ -684,16 +722,21 @@ def _prepare_rh_subproblem(act_data: dict, t: int, net_inv: np.ndarray, arrivals
     sub["suppliers"] = [{**sup, "weekly_capacity": sup["weekly_capacity"][t:T]} for sup in act_data["suppliers"]]
     sub["skus"] = [dict(sku) for sku in act_data["skus"]]
     raw_preds: list[list[float]] = []
-    for i, sku in enumerate(sub["skus"]):
+    pred_arrays: list[np.ndarray] = []
+    for sku in sub["skus"]:
         cid = sku["id"]
         spec = fc["model_specs"][cid]
         exog = exog_arrays[cid] if exog_arrays is not None else (np.asarray(cluster_exog[cid], dtype=float) if cluster_exog and cid in cluster_exog else None)
         mask_cols = mask_cols_map[cid] if mask_cols_map is not None else _resolve_future_exog_mask_cols(cid, strict_future_exog, exog_mask_col_idx=exog_mask_col_idx, price_col_idx=price_col_idx)
         s_arr = series_arrays[cid] if series_arrays is not None else np.asarray(cluster_series[cid], dtype=float)
         pred_rem = _fit_forecast_candidate(s_arr, train_weeks + t, rem, spec, exog=exog, mask_future_exog_cols=mask_cols)
+        pred_arrays.append(pred_rem)
         raw_preds.append(np.round(pred_rem, 2).tolist())
-        shift = float(fc["cost_aware_shifts"].get(cid, 0.0)) if add_cost_aware_shift else 0.0
-        sku["demand"] = np.round(pred_rem + shift, 2).tolist()
+    raw_shifts = np.array([float(fc["cost_aware_shifts"].get(sku["id"], 0.0)) if add_cost_aware_shift else 0.0 for sku in sub["skus"]], dtype=float)
+    shift_scale = _compute_warehouse_shift_scale(act_data, t, net_inv, arrivals_sched, raw_preds, raw_shifts) if add_cost_aware_shift else 0.0
+    for i, sku in enumerate(sub["skus"]):
+        shift = float(raw_shifts[i]) * shift_scale if add_cost_aware_shift else 0.0
+        sku["demand"] = np.round(pred_arrays[i] + shift, 2).tolist() if add_cost_aware_shift and shift > 0.0 else raw_preds[i]
         sku["initial_inventory"] = max(0.0, float(net_inv[i]))
         sku["initial_backorder"] = max(0.0, float(-net_inv[i]))
         sku["in_transit"] = arrivals_sched[i, t:T].tolist()
@@ -726,6 +769,7 @@ def solve_rolling_horizon_pto(act_data: dict, cluster_series: dict, cluster_exog
     failed_weeks: list[int] = []
     fallback_weeks: list[int] = []
     soft_slack_weeks: list[int] = []
+    relaxed_eoh_weeks: list[int] = []
     weekly_solve_times: list[float] = []
     weekly_achieved_gaps: list[float | None] = []
     cum_spend = 0.0
@@ -780,6 +824,23 @@ def solve_rolling_horizon_pto(act_data: dict, cluster_series: dict, cluster_exog
                         wk_solve_time += float(sub_res.get("solve_time_sec") or 0.0)
                         if sub_res.get("success"):
                             soft_slack_weeks.append(t + 1)
+                if not sub_res.get("success") and bool(sub.get("end_of_horizon_safety", False)) and (t + min_lead == T - 1):
+                    rem_wk = wk_budget - wk_solve_time
+                    if rem_wk >= 0.25:
+                        eoh_sub = copy.deepcopy(sub_noshift if sub_noshift is not None else sub)
+                        eoh_sub["warehouse_capacity"] = w_nom
+                        eoh_sub["end_of_horizon_safety"] = False
+                        sub_res = solve_milp(eoh_sub, max(mip_rel_gap, 0.015), rem_wk, use_cache=False, pack_mode=pack_mode)
+                        wk_solve_time += float(sub_res.get("solve_time_sec") or 0.0)
+                        if not sub_res.get("success"):
+                            rem_wk = wk_budget - wk_solve_time
+                            if rem_wk >= 0.25:
+                                sub_res = solve_milp(eoh_sub, max(mip_rel_gap, 0.015), rem_wk, use_cache=False, allow_warehouse_slack=True, pack_mode=pack_mode)
+                                wk_solve_time += float(sub_res.get("solve_time_sec") or 0.0)
+                                if sub_res.get("success"):
+                                    soft_slack_weeks.append(t + 1)
+                        if sub_res.get("success"):
+                            relaxed_eoh_weeks.append(t + 1)
                 if sub_res.get("achieved_gap") is not None:
                     wk_gap = float(sub_res["achieved_gap"])
             weekly_solve_times.append(round(wk_solve_time, 6))
@@ -812,6 +873,7 @@ def solve_rolling_horizon_pto(act_data: dict, cluster_series: dict, cluster_exog
         "failed_weeks": failed_weeks,
         "fallback_weeks": fallback_weeks,
         "soft_slack_weeks": soft_slack_weeks,
+        "relaxed_eoh_weeks": relaxed_eoh_weeks,
         "weekly_solve_times": weekly_solve_times,
         "weekly_achieved_gaps": weekly_achieved_gaps,
         "max_weekly_solve_time_sec": float(max(weekly_solve_times)) if weekly_solve_times else 0.0,
